@@ -1,0 +1,6 @@
+/target
+result
+result-*
+.terraform/
+.terraform.lock.hcl
+*.tfstate*

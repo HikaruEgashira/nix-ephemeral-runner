@@ -1,0 +1,144 @@
+{
+  "branchCaps": [
+    {
+      "branchPrefix": "bot/",
+      "max": 2,
+      "repos": [
+        "acme/app"
+      ]
+    }
+  ],
+  "broker": {
+    "certificate": "/etc/gh-runner/host.crt",
+    "privateKey": "/etc/gh-runner/host.tpm.key",
+    "profileArn": "arn:aws:rolesanywhere:us-east-1:000000000000:profile/00000000-0000-0000-0000-000000000000",
+    "queueUrl": "https://sqs.us-east-1.amazonaws.com/000000000000/runners-queued",
+    "region": "us-east-1",
+    "roleArn": "arn:aws:iam::000000000000:role/runners-host",
+    "signingHelper": "aws_signing_helper",
+    "trustAnchorArn": "arn:aws:rolesanywhere:us-east-1:000000000000:trust-anchor/00000000-0000-0000-0000-000000000000",
+    "url": "https://broker.example.invalid/"
+  },
+  "cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "limits": {
+    "agentMax": 20,
+    "guiMax": 1,
+    "jitParallelism": 4,
+    "repoCpuShare": 0.5,
+    "sharedMax": 32
+  },
+  "memory": {
+    "budgetGiB": 44,
+    "floorGiB": 12,
+    "sharedWarmupSec": 20,
+    "warmupSec": 180
+  },
+  "owners": [
+    "acme",
+    "prio"
+  ],
+  "paths": {
+    "runDir": "/run/gh-runner",
+    "slot": "gh-runner-slot",
+    "stateDir": "/var/lib/gh-runner"
+  },
+  "pressure": {
+    "cpuSomeAvg10Max": 50,
+    "ioFullAvg10Max": 5,
+    "memoryFullAvg10Max": 1
+  },
+  "priorityRepos": [
+    "prio/*"
+  ],
+  "sizes": [
+    {
+      "cpuQuotaPercent": 200,
+      "cpuWeight": 50,
+      "kind": "cli",
+      "label": "self-2vcpu-ubuntu-2404",
+      "memMaxGiB": 4,
+      "reserveGiB": 1,
+      "shared": true,
+      "vcpu": 2
+    },
+    {
+      "cpuQuotaPercent": null,
+      "cpuWeight": null,
+      "kind": "cli",
+      "label": "self-4vcpu-ubuntu-2404",
+      "memMaxGiB": 8,
+      "reserveGiB": 4,
+      "shared": false,
+      "vcpu": 4
+    },
+    {
+      "cpuQuotaPercent": null,
+      "cpuWeight": null,
+      "kind": "cli",
+      "label": "self-8vcpu-ubuntu-2404",
+      "memMaxGiB": 16,
+      "reserveGiB": 8,
+      "shared": false,
+      "vcpu": 8
+    },
+    {
+      "cpuQuotaPercent": null,
+      "cpuWeight": null,
+      "kind": "cli",
+      "label": "self-16vcpu-ubuntu-2404",
+      "memMaxGiB": 32,
+      "reserveGiB": 16,
+      "shared": false,
+      "vcpu": 16
+    },
+    {
+      "cpuQuotaPercent": null,
+      "cpuWeight": null,
+      "kind": "gui",
+      "label": "self-4vcpu-ubuntu-2404-gui",
+      "memMaxGiB": 8,
+      "reserveGiB": 4,
+      "shared": false,
+      "vcpu": 4
+    },
+    {
+      "cpuQuotaPercent": 200,
+      "cpuWeight": 20,
+      "kind": "agent",
+      "label": "self-2vcpu-ubuntu-2404-agent",
+      "memMaxGiB": 6,
+      "reserveGiB": 2,
+      "shared": true,
+      "vcpu": 2
+    },
+    {
+      "cpuQuotaPercent": 400,
+      "cpuWeight": 20,
+      "kind": "agent",
+      "label": "self-4vcpu-ubuntu-2404-agent",
+      "memMaxGiB": 6,
+      "reserveGiB": 2,
+      "shared": true,
+      "vcpu": 4
+    }
+  ],
+  "slice": "ghrunner.slice",
+  "unitPrefix": "gh-job"
+}

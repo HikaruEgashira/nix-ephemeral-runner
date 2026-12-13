@@ -1,0 +1,114 @@
+# NixOS VM test of the host side: the module's units and slice, the job network, the dispatcher's
+# admission on a saved queue, and the syscall tools. Booting a real job needs the Ubuntu base rootfs
+# from the network and is outside this test (see the Roadmap in README.md).
+{ self }:
+{ lib, ... }:
+{
+  name = "ephemeral-runner";
+
+  nodes.host =
+    { lib, ... }:
+    {
+      imports = [
+        self.nixosModules.default
+        ./example.nix
+      ];
+      virtualisation.memorySize = 4096;
+      virtualisation.cores = 4;
+      services.ephemeral-runner = {
+        cpus = lib.mkForce (lib.range 0 3);
+        sizes = lib.mkForce [
+          2
+          4
+        ];
+        agent.sizes = lib.mkForce [ 2 ];
+        memory.floorGiB = lib.mkForce 1;
+        mirror.enable = false;
+      };
+      # No network in the VM: do not build the base rootfs.
+      systemd.services.gh-runner-base.wantedBy = lib.mkForce [ ];
+    };
+
+  testScript = ''
+    import json
+
+    host.wait_for_unit("multi-user.target")
+    host.wait_for_unit("gh-runner-netns.service")
+
+    with subtest("job network"):
+        host.succeed("ip -4 addr show gh-svc | grep -q 'inet 10.201.0.1/32'")
+        host.succeed("iptables -S GH-JOB-IN | grep -q -- '-d 10.201.0.1/32 -p tcp -m tcp --dport 5000 -j ACCEPT'")
+        host.succeed("iptables -S GH-JOB-OUT | grep -q -- '-d 192.168.0.0/16 -j REJECT'")
+        host.succeed("iptables -t nat -S POSTROUTING | grep -q -- '-s 10.201.0.0/16 ! -d 10.201.0.0/16 -j MASQUERADE'")
+        out = host.succeed("gh-runner-jobnet up 0000abcd").strip()
+        addr, gw = out.split()
+        assert addr.startswith("10.201.") and addr.endswith("/30"), out
+        host.succeed("ip link show gv0000abcd")
+        host.succeed("gh-runner-jobnet down 0000abcd")
+        host.fail("ip link show gv0000abcd")
+
+    with subtest("slice limits come from the module"):
+        host.succeed("systemctl start ghrunner.slice")
+        assert host.succeed("systemctl show ghrunner.slice -p MemoryMax --value").strip() == str(44 * 1024**3)
+        assert host.succeed("systemctl show ghrunner.slice -p MemoryHigh --value").strip() == str(40 * 1024**3)
+
+    with subtest("rendered configuration"):
+        host.succeed("gh-runner-dispatcher check-config /etc/gh-runner/config.json")
+        conf = json.loads(host.succeed("cat /etc/gh-runner/config.json"))
+        labels = [s["label"] for s in conf["sizes"]]
+        assert labels == ["self-2vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404-gui", "self-2vcpu-ubuntu-2404-agent"], labels
+        host.succeed("grep -q '^SERVICE_ADDR=10.201.0.1$' /etc/gh-runner/runner.conf")
+        host.succeed("grep -q '^npm_config_cache=/var/lib/gh-runner/cache/npm$' /etc/gh-runner/cache.env")
+
+    with subtest("admission on a saved queue"):
+        def pending(job, label, repo="acme/app"):
+            return {"repo": repo, "job_id": job, "label": label, "branch": "main", "first_seen": job}
+        queue = {
+            "version": 1,
+            "runners": {},
+            "finished": {},
+            "pending": {
+                "acme/app#1": pending(1, "self-2vcpu-ubuntu-2404"),
+                "acme/app#2": pending(2, "self-4vcpu-ubuntu-2404"),
+                "acme/app#3": pending(3, "self-4vcpu-ubuntu-2404"),
+                "stranger/app#4": pending(4, "self-2vcpu-ubuntu-2404", repo="stranger/app"),
+            },
+        }
+        host.succeed(f"echo '{json.dumps(queue)}' > /tmp/queue.json")
+        plan = json.loads(host.succeed("gh-runner-dispatcher plan --config /etc/gh-runner/config.json --state /tmp/queue.json"))
+        print(plan)
+        by_job = {d["job_id"]: d for d in plan["decisions"]}
+        assert by_job[1]["start"], plan
+        # 4 CPUs in the pool: the second dedicated 4-vCPU job cannot get CPUs, or the 4 GiB VM's
+        # floor refuses it first.
+        assert not by_job[3]["start"], plan
+        assert by_job[3]["reason"] in ("Cpu", "Floor"), plan
+
+    with subtest("work folders"):
+        host.succeed("mkdir -p /tmp/w")
+        assert host.succeed("gh-runner-worktree create 0000abcd /tmp/w").strip() == "directory"
+        assert host.succeed("stat -c %a /tmp/w/0000abcd").strip() == "700"
+        host.fail("gh-runner-worktree create ../etc0 /tmp/w")
+        assert host.succeed("gh-runner-worktree destroy 0000abcd /tmp/w").strip() == "directory"
+        assert host.succeed("gh-runner-worktree destroy 0000abcd /tmp/w").strip() == "absent"
+
+    with subtest("cache partitions"):
+        part = host.succeed("gh-runner-cache-part /var/lib/gh-runner/cache /var/lib/gh-runner acme pr").strip()
+        assert part == "/var/lib/gh-runner/cache/sealed/acme/pr", part
+        assert host.succeed(f"stat -c %a {part}").strip() == "700"
+        host.succeed(f"test -d {part}/data/npm && test -d {part}/home")
+        host.fail("gh-runner-cache-part /var/lib/gh-runner/cache /var/lib/gh-runner acme other")
+        host.fail("gh-runner-cache-part /var/lib/gh-runner/cache /var/lib/gh-runner '../x' pr")
+
+    with subtest("cache-mount binds only directories under the allowed root"):
+        host.succeed("mkdir -p /tmp/target && echo hi > " + part + "/data/probe")
+        host.succeed("ln -sfn / /var/lib/gh-runner/cache/sealed/escape")
+        host.succeed("systemd-run --unit=probe-ns -p PrivateUsers=yes -p PrivateMounts=yes sleep 300")
+        host.wait_until_succeeds("systemctl show -p MainPID --value probe-ns | grep -qv '^0$'")
+        pid = host.succeed("systemctl show -p MainPID --value probe-ns").strip()
+        host.fail(f"gh-runner-cache-mount {pid} /var/lib/gh-runner/cache/sealed /var/lib/gh-runner/cache/sealed/escape /tmp/target")
+        host.succeed(f"gh-runner-cache-mount {pid} /var/lib/gh-runner/cache/sealed {part}/data /tmp/target")
+        host.succeed(f"nsenter -t {pid} -m cat /tmp/target/probe | grep -q hi")
+        host.fail("test -e /tmp/target/probe")
+  '';
+}

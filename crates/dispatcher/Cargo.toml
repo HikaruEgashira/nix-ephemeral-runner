@@ -1,0 +1,20 @@
+[package]
+name = "gh-runner-dispatcher"
+description = "Receives queued workflow_job events and starts one ephemeral runner per job"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gh-runner-dispatcher"
+path = "src/main.rs"
+
+[dependencies]
+gh-runner-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "gh-runner-worktree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gh-runner-worktree"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true

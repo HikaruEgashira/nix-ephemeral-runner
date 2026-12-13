@@ -1,0 +1,163 @@
+# Evaluation-time logic: everything that is fixed once the configuration is known.
+# The runtime tools (Rust and shell) read the values rendered here and embed none of them.
+{ lib }:
+rec {
+  # `self-4vcpu-ubuntu-2404`, `self-4vcpu-ubuntu-2404-gui`, `self-2vcpu-ubuntu-2404-agent`
+  mkLabel =
+    {
+      prefix,
+      os,
+      vcpu,
+      kind,
+    }:
+    "${prefix}${toString vcpu}vcpu-${os}${lib.optionalString (kind != "cli") "-${kind}"}";
+
+  # The label table: one row per label with its unit limits and what it reserves from the budget.
+  sizes =
+    cfg:
+    let
+      label = vcpu: kind: mkLabel {
+        prefix = cfg.labelPrefix;
+        os = cfg.labelOs;
+        inherit vcpu kind;
+      };
+      cli = map (
+        vcpu:
+        let
+          shared = cfg.shared.enable && vcpu == 2;
+        in
+        {
+          label = label vcpu "cli";
+          kind = "cli";
+          inherit vcpu shared;
+          memMaxGiB = vcpu * cfg.memPerVcpuGiB;
+          reserveGiB = if shared then cfg.shared.reserveGiB else vcpu * cfg.reservePerVcpuGiB;
+          cpuQuotaPercent = if shared then vcpu * 100 else null;
+          cpuWeight = if shared then cfg.shared.cpuWeight else null;
+        }
+      ) cfg.sizes;
+      gui = map (vcpu: {
+        label = label vcpu "gui";
+        kind = "gui";
+        inherit vcpu;
+        shared = false;
+        memMaxGiB = vcpu * cfg.memPerVcpuGiB;
+        reserveGiB = vcpu * cfg.reservePerVcpuGiB;
+        cpuQuotaPercent = null;
+        cpuWeight = null;
+      }) (lib.optionals cfg.gui.enable cfg.gui.sizes);
+      agent = map (vcpu: {
+        label = label vcpu "agent";
+        kind = "agent";
+        inherit vcpu;
+        shared = true;
+        memMaxGiB = cfg.agent.memMaxGiB;
+        reserveGiB = cfg.agent.reserveGiB;
+        cpuQuotaPercent = vcpu * 100;
+        cpuWeight = cfg.agent.cpuWeight;
+      }) cfg.agent.sizes;
+    in
+    cli ++ gui ++ agent;
+
+  labels = cfg: map (s: s.label) (sizes cfg);
+
+  # Derived slice limits: the budget is the hard ceiling, reclaim starts a little below it.
+  slice = cfg: {
+    memoryHighGiB = lib.max 1 (cfg.memory.budgetGiB - cfg.memory.highMarginGiB);
+    memoryMaxGiB = cfg.memory.budgetGiB;
+  };
+
+  # The host-side service address and the /16 the job networks are carved from.
+  network = cfg: {
+    cidr = "${cfg.network.prefix}.0.0/16";
+    serviceAddress = "${cfg.network.prefix}.0.1";
+  };
+
+  # Shared-cache environment injected into every job. Paths are the same on the host and in the job.
+  cacheEnv =
+    cfg:
+    let
+      c = "${cfg.stateDir}/cache";
+    in
+    {
+      RUNNER_TOOL_CACHE = "${c}/toolcache";
+      AGENT_TOOLSDIRECTORY = "${c}/toolcache";
+      npm_config_cache = "${c}/npm";
+      YARN_CACHE_FOLDER = "${c}/yarn";
+      PNPM_STORE_DIR = "${c}/pnpm-store";
+      BUN_INSTALL_CACHE_DIR = "${c}/bun";
+      PIP_CACHE_DIR = "${c}/pip";
+      UV_CACHE_DIR = "${c}/uv";
+      GOMODCACHE = "${c}/go/mod";
+      GOCACHE = "${c}/go/build";
+      # Per job: concurrent jobs' cache cleanups must not delete each other's registry/src.
+      CARGO_HOME = "/home/runner/.cargo";
+      GRADLE_USER_HOME = "${c}/gradle";
+      ANDROID_HOME = "${c}/android-sdk";
+      ANDROID_SDK_ROOT = "${c}/android-sdk";
+      ANDROID_USER_HOME = "${c}/android-user";
+      TF_PLUGIN_CACHE_DIR = "${c}/terraform-providers";
+    };
+
+  # KEY=VALUE text for the shell tools (sourced, so values are quoted).
+  toEnvFile =
+    attrs: lib.concatStrings (lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg (toString v)}\n") attrs);
+
+  # The shell layer's settings: paths and addresses only, no thresholds.
+  runnerConf =
+    cfg:
+    toEnvFile {
+      ROOT = cfg.stateDir;
+      CACHE_DIR = "${cfg.stateDir}/cache";
+      UNIT_PREFIX = cfg.unitPrefix;
+      JOB_NET_PREFIX = cfg.network.prefix;
+      SERVICE_ADDR = (network cfg).serviceAddress;
+      MIRROR_PORT = cfg.mirror.port;
+      GUI_SLOTS = if cfg.gui.enable then 1 else 0;
+      NODE_VERSION = cfg.base.nodeVersion;
+      GO_VERSION = cfg.base.goVersion;
+    };
+
+  # The dispatcher's configuration (read by crates/core `Config`).
+  dispatcherConfig =
+    {
+      cfg,
+      slot,
+    }:
+    {
+      sizes = sizes cfg;
+      inherit (cfg) cpus owners priorityRepos;
+      memory = {
+        inherit (cfg.memory) budgetGiB floorGiB warmupSec;
+        sharedWarmupSec = cfg.shared.warmupSec;
+      };
+      pressure = cfg.pressure;
+      limits = {
+        guiMax = cfg.gui.max;
+        agentMax = cfg.agent.max;
+        sharedMax = cfg.shared.max;
+        inherit (cfg) jitParallelism repoCpuShare;
+      };
+      branchCaps = cfg.branchCaps;
+      slice = "ghrunner.slice";
+      unitPrefix = cfg.unitPrefix;
+      broker = {
+        inherit (cfg.broker)
+          region
+          url
+          queueUrl
+          certificate
+          privateKey
+          trustAnchorArn
+          profileArn
+          roleArn
+          ;
+        signingHelper = cfg.broker.signingHelper;
+      };
+      paths = {
+        stateDir = cfg.stateDir;
+        runDir = "/run/gh-runner";
+        inherit slot;
+      };
+    };
+}
