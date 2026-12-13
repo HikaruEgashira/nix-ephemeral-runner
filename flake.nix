@@ -32,10 +32,7 @@
         nix-ephemeral-runner = final.callPackage ./nix/package.nix { };
       };
 
-      nixosModules.default = {
-        imports = [ ./nix/module.nix ];
-        nixpkgs.overlays = [ self.overlays.default ];
-      };
+      nixosModules.default = ./nix/module.nix;
 
       # `nix eval --json .#legacyPackages.x86_64-linux.exampleConfig > nix/tests/config.json` regenerates the fixture.
       legacyPackages = forAll (pkgs: {

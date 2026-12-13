@@ -59,8 +59,8 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.nix-ephemeral-runner;
-      defaultText = lib.literalExpression "pkgs.nix-ephemeral-runner";
+      default = pkgs.callPackage ./package.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { }";
       description = "Package with the dispatcher, the slot tools and the in-job files.";
     };
 
