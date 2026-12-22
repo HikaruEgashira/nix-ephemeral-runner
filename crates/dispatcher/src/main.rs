@@ -13,7 +13,7 @@ use gh_runner_core::{parse_unit_name, protocol, Action, Config, JobEvent, Kind};
 use gh_runner_dispatcher::aws::{self, now_secs, parse_rfc3339, Aws};
 use gh_runner_dispatcher::metrics::{block, Metrics, Observation, Start};
 use gh_runner_dispatcher::pool::{self, Sample};
-use gh_runner_dispatcher::select::{select, Head, Pick};
+use gh_runner_dispatcher::select::{select, Head, IoPace, Pick};
 use gh_runner_dispatcher::state::{key, Runner, State};
 use gh_runner_dispatcher::{live_units, parse_cpus, unit_command};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,6 +104,7 @@ struct Dispatcher {
     state: State,
     state_path: PathBuf,
     head: Option<Head>,
+    io: IoPace,
     metrics: Option<Metrics>,
     blocks: BTreeSet<&'static str>,
     sample: Sample,
@@ -382,6 +383,7 @@ impl Dispatcher {
                 &self.state,
                 &self.sample,
                 &mut self.head,
+                &mut self.io,
                 &tried,
                 parallelism,
                 now,
@@ -642,6 +644,7 @@ fn plan(config: &Config, state: &State) -> serde_json::Value {
         state,
         &sample,
         &mut None,
+        &mut IoPace::default(),
         &BTreeSet::new(),
         usize::MAX,
         now,
@@ -732,6 +735,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 state: State::load(&state_path),
                 state_path,
                 head: None,
+                io: IoPace::default(),
                 metrics: config
                     .metrics
                     .as_ref()

@@ -11,6 +11,87 @@ use std::collections::BTreeSet;
 const HOLD: u64 = 120;
 const RELEASE: u64 = 60;
 
+/// While IO pressure is at or above its ceiling but falls, `IO_STARTS` jobs may start every
+/// `IO_INTERVAL` seconds.
+const IO_INTERVAL: u64 = 4;
+const IO_STARTS: usize = 1;
+/// The kernel updates `avg10` every two seconds: a value that stays longer than this has levelled off.
+const IO_FLAT: u64 = 4;
+/// Readings further apart say nothing about the trend between them.
+const IO_GAP: u64 = 10;
+
+/// How IO pressure (`full avg10`) moved over the readings so far. Times are in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IoTrend {
+    value: f64,
+    /// Time since the value last fell.
+    flat: u64,
+    /// Time the value has been falling, counted anew after a paced start. `None` when it is not.
+    falling: Option<u64>,
+}
+
+/// Judges one reading of IO pressure, `elapsed` seconds after the one that gave `before`. Returns
+/// the new trend and how many jobs may start now, `None` for no limit.
+pub fn pace_io(
+    before: Option<IoTrend>,
+    value: f64,
+    max: f64,
+    elapsed: u64,
+) -> (IoTrend, Option<usize>) {
+    let (flat, falling) = match before.filter(|_| elapsed <= IO_GAP) {
+        Some(b) if value < b.value => (0, Some(b.falling.map_or(0, |s| s + elapsed))),
+        Some(b) if value == b.value => {
+            let flat = b.flat + elapsed;
+            let falling = b.falling.filter(|_| flat <= IO_FLAT);
+            (flat, falling.map(|s| s + elapsed))
+        }
+        _ => (0, None),
+    };
+    let trend = IoTrend {
+        value,
+        flat,
+        falling,
+    };
+    let starts = if value < max {
+        None
+    } else if falling.is_some_and(|s| s >= IO_INTERVAL) {
+        Some(IO_STARTS)
+    } else {
+        Some(0)
+    };
+    (trend, starts)
+}
+
+/// The IO trend between scheduling decisions.
+#[derive(Clone, Debug, Default)]
+pub struct IoPace {
+    at: u64,
+    trend: Option<IoTrend>,
+}
+
+impl IoPace {
+    fn read(&mut self, value: Option<f64>, max: f64, now: u64) -> Option<usize> {
+        // A clock that went backwards leaves the trend unknown.
+        let elapsed = now.checked_sub(self.at);
+        self.at = now;
+        let Some(value) = value else {
+            self.trend = None;
+            return None;
+        };
+        let before = self.trend.filter(|_| elapsed.is_some());
+        let (trend, starts) = pace_io(before, value, max, elapsed.unwrap_or(0));
+        self.trend = Some(trend);
+        starts
+    }
+
+    /// Paced jobs start now: the next ones wait a whole interval.
+    fn started(&mut self) {
+        if let Some(falling) = self.trend.as_mut().and_then(|t| t.falling.as_mut()) {
+            *falling = 0;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Head {
     pub key: String,
@@ -38,6 +119,7 @@ pub fn select(
     state: &State,
     sample: &Sample,
     head: &mut Option<Head>,
+    io: &mut IoPace,
     skip: &BTreeSet<String>,
     limit: usize,
     now: u64,
@@ -47,6 +129,12 @@ pub fn select(
     let mut runners: Vec<Runner> = state.runners.values().cloned().collect();
     let mut hold: Option<Hold> = None;
     let mut front = None;
+    let io_starts = io.read(sample.io_full_avg10, config.pressure.io_full_avg10_max, now);
+    // What a paced start is judged by: everything but the IO pressure.
+    let paced = Sample {
+        io_full_avg10: None,
+        ..sample.clone()
+    };
     let waiting = state.candidates(config, now);
     for job in waiting.iter().cloned() {
         if out.picks.len() >= limit {
@@ -61,6 +149,10 @@ pub fn select(
             out.held += 1;
             continue;
         }
+        let sample = match io_starts {
+            Some(n) if out.picks.len() < n => &paced,
+            _ => sample,
+        };
         let refs: Vec<&Runner> = runners.iter().collect();
         let others = state.pending.values().any(|p| p.repo != job.repo);
         let decision = |hold: Hold| {
@@ -119,6 +211,9 @@ pub fn select(
             }
         }
     }
+    if io_starts.is_some() && !out.picks.is_empty() {
+        io.started();
+    }
     // A round cut short by its limit or by pressure did not look at the head again: keep it.
     if front.is_some()
         || (out.picks.len() < limit
@@ -154,12 +249,23 @@ mod tests {
     }
 
     fn run(state: &State, sample: &Sample, head: &mut Option<Head>, now: u64) -> Selection {
+        run_paced(state, sample, head, &mut IoPace::default(), now)
+    }
+
+    fn run_paced(
+        state: &State,
+        sample: &Sample,
+        head: &mut Option<Head>,
+        io: &mut IoPace,
+        now: u64,
+    ) -> Selection {
         let mut n = 0;
         select(
             &config(),
             state,
             sample,
             head,
+            io,
             &BTreeSet::new(),
             16,
             now,
@@ -224,10 +330,20 @@ mod tests {
             ..Sample::default()
         };
         let mut n = 0;
-        select(&c, s, &sample, &mut None, &BTreeSet::new(), 64, 200, || {
-            n += 1;
-            n
-        })
+        select(
+            &c,
+            s,
+            &sample,
+            &mut None,
+            &mut IoPace::default(),
+            &BTreeSet::new(),
+            64,
+            200,
+            || {
+                n += 1;
+                n
+            },
+        )
     }
 
     fn queue_for(s: &mut State, job: u64, repo: &str, branch: &str, label: &str, at: u64) {
@@ -353,5 +469,113 @@ mod tests {
         let out = run(&s, &sample, &mut head, 100);
         assert_eq!((out.picks.len(), out.refused.len()), (0, 1));
         assert_eq!(head, before);
+    }
+
+    /// The starts `pace_io` allows for one reading per second, each allowance being used.
+    fn paced(values: &[f64]) -> Vec<Option<usize>> {
+        let mut io = IoPace::default();
+        let mut starts = Vec::new();
+        for (now, value) in (100..).zip(values) {
+            starts.push(io.read(Some(*value), 5.0, now));
+            if starts.last().unwrap().is_some_and(|n| n > 0) {
+                io.started();
+            }
+        }
+        starts
+    }
+
+    #[test]
+    fn rising_or_level_io_pressure_starts_nothing() {
+        let rising: Vec<f64> = (0..20).map(|i| 6.0 + f64::from(i)).collect();
+        assert!(paced(&rising).iter().all(|s| *s == Some(0)));
+        assert!(paced(&[20.0; 20]).iter().all(|s| *s == Some(0)));
+        // The ceiling itself counts as pressure.
+        assert_eq!(paced(&[5.0]), [Some(0)]);
+    }
+
+    #[test]
+    fn falling_io_pressure_starts_a_few_jobs_per_interval() {
+        // The kernel updates the value every two seconds.
+        let falling: Vec<f64> = (0..15).map(|i| 60.0 - f64::from(i / 2)).collect();
+        let starts = paced(&falling);
+        let at: Vec<usize> = (0..15).filter(|i| starts[*i] != Some(0)).collect();
+        // It falls first at 2.
+        assert_eq!(at, [6, 10, 14]);
+        assert!(at.iter().all(|i| starts[*i] == Some(IO_STARTS)));
+    }
+
+    #[test]
+    fn io_pressure_that_rises_or_levels_off_stops_the_pace() {
+        let trend = |falling| IoTrend {
+            value: 30.0,
+            flat: 0,
+            falling,
+        };
+        let falling = Some(trend(Some(3)));
+        assert_eq!(pace_io(falling, 29.0, 5.0, 1).1, Some(IO_STARTS));
+        assert_eq!(pace_io(falling, 30.0, 5.0, 1).1, Some(IO_STARTS));
+        // After a rise, a whole interval of falling is needed again.
+        let (risen, starts) = pace_io(falling, 31.0, 5.0, 1);
+        assert_eq!((risen.falling, starts), (None, Some(0)));
+        assert_eq!(pace_io(Some(risen), 30.0, 5.0, 1).1, Some(0));
+        // Level for too long, or not looked at for too long.
+        assert_eq!(pace_io(falling, 30.0, 5.0, IO_FLAT + 1).1, Some(0));
+        assert_eq!(pace_io(falling, 29.0, 5.0, IO_GAP).1, Some(IO_STARTS));
+        assert_eq!(pace_io(falling, 29.0, 5.0, IO_GAP + 1).1, Some(0));
+    }
+
+    #[test]
+    fn a_clock_that_goes_backwards_forgets_the_io_trend() {
+        let mut io = IoPace::default();
+        for (now, value) in [(100, 30.0), (101, 29.0), (104, 28.0)] {
+            assert_eq!(io.read(Some(value), 5.0, now), Some(0));
+        }
+        assert_eq!(io.read(Some(27.0), 5.0, 90), Some(0));
+        assert_eq!(io.trend.unwrap().falling, None);
+    }
+
+    #[test]
+    fn low_io_pressure_does_not_limit_starts() {
+        assert_eq!(paced(&[4.9, 1.0, 4.9]), [None; 3]);
+        let mut s = State::default();
+        for job in 1..=3 {
+            queue(&mut s, job, "self-2vcpu-ubuntu-2404", 0);
+        }
+        let mut sample = calm(50.0);
+        sample.io_full_avg10 = Some(4.9);
+        assert_eq!(run(&s, &sample, &mut None, 100).picks.len(), 3);
+    }
+
+    #[test]
+    fn a_paced_round_starts_its_share_and_reports_io_for_the_rest() {
+        let mut s = State::default();
+        for job in 1..=3 {
+            queue(&mut s, job, "self-2vcpu-ubuntu-2404", 0);
+        }
+        let mut sample = calm(50.0);
+        let mut io = IoPace::default();
+        let mut round = |io_full: f64, cpu: f64, now| {
+            sample.io_full_avg10 = Some(io_full);
+            sample.cpu_some_avg10 = Some(cpu);
+            let out = run_paced(&s, &sample, &mut None, &mut io, now);
+            let blocks: Vec<_> = out
+                .refused
+                .iter()
+                .map(|(_, r)| crate::metrics::block(r))
+                .collect();
+            (out.picks.len(), blocks)
+        };
+        assert_eq!(round(40.0, 0.0, 100), (0, vec!["blockIoMs"]));
+        assert_eq!(round(38.0, 0.0, 102), (0, vec!["blockIoMs"]));
+        assert_eq!(round(36.0, 0.0, 104), (0, vec!["blockIoMs"]));
+        // Other pressure still refuses, and does not use up the turn.
+        assert_eq!(round(34.0, 90.0, 106), (0, vec!["blockCpuMs"]));
+        assert_eq!(round(34.0, 0.0, 106), (IO_STARTS, vec!["blockIoMs"]));
+        // The next batch of the same scheduling round waits.
+        assert_eq!(round(34.0, 0.0, 106), (0, vec!["blockIoMs"]));
+        assert_eq!(round(32.0, 0.0, 108), (0, vec!["blockIoMs"]));
+        assert_eq!(round(30.0, 0.0, 110), (IO_STARTS, vec!["blockIoMs"]));
+        assert_eq!(round(33.0, 0.0, 114), (0, vec!["blockIoMs"]));
+        assert_eq!(round(4.0, 0.0, 116), (3, vec![]));
     }
 }

@@ -99,6 +99,11 @@ inactive page cache), not `memory.current`: jobs that have ended leave their pag
 slice, and counting it as use keeps an idle host from starting jobs. A job starts when the working set,
 the growth still expected from units that are warming up, and its own growth fit below `MemoryHigh`.
 
+**IO pressure.** `avg10` stays above its ceiling for a while after a burst has ended. While it is at or
+above `pressure.ioFullAvg10Max` and rises or stays level, no job starts. Once it has been falling for four
+seconds, one job starts every four seconds, until it rises again (nothing starts) or drops below the
+ceiling (no limit). The other capacity rules apply to these jobs too.
+
 **Disk IO.** Weights decide who waits when the disk is busy; they do not cap a job on an idle disk.
 `ghrunner.slice` has `IOWeight=50` (`io.weight`) against 100 for `system.slice` and the other top-level
 slices, so host services go before jobs. Each job unit has `IOWeight=100`, so the jobs share the slice's
@@ -117,7 +122,7 @@ The weights need all of the following; otherwise they are set but have no effect
 
 Work that a job hands to a host service, such as a build in nix-daemon or a pull through the Docker Hub
 mirror, is charged to that service. `io.max` is not used: its limits are per device and in absolute
-numbers, and would also slow a job on an idle disk. The PSI check at admission is unchanged, and weights
+numbers, and would also slow a job on an idle disk. The PSI check at admission still applies, and weights
 do not by themselves lower the host's IO pressure: one job that saturates the disk can still delay new starts.
 
 **Where jobs write.** These are all the places the slot's mounts let a job write to on disk (`runner/slot.sh`):
@@ -315,7 +320,7 @@ to see the dispatcher configuration a host renders.
 | `memory.warmupSec` | `180` | Seconds a new dedicated or agent unit counts as its full expected growth. |
 | `memory.highMarginGiB` | `4` | The slice's `MemoryHigh` is the budget minus this. |
 | `io.weight` | `50` | `IOWeight` of the slice that holds all jobs; other slices have 100. Needs `bfq` or iocost on the disk (see [Design](#design)). |
-| `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) at or above which no job starts. |
+| `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) at or above which no job starts. While IO pressure falls, one job per four seconds starts even above its ceiling. |
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
 | `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 2 of every 3 minutes). |
 | `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |
@@ -379,7 +384,6 @@ yet. Each has an issue in this repository.
 
 - Adaptive shared capacity: raising the shared 2-vCPU limit in steps under low PSI and lowering it under
   pressure.
-- IO recovery pacing: one start per four seconds after a burst, instead of none until `avg10` falls.
 - A Nix-built base image instead of `debootstrap` + `apt`.
 - Mapping the TLA+ models to the Rust implementation (they describe the original dispatcher).
 - A probe that `open_by_handle_at` is unusable inside a job (was a Python check in `slot-test.sh`).

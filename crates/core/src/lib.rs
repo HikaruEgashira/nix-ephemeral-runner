@@ -73,7 +73,8 @@ pub struct Memory {
     pub shared_warmup_sec: u64,
 }
 
-/// Host PSI `avg10` ceilings, in percent. A sample above any of them stops new launches.
+/// Host PSI `avg10` ceilings, in percent. A sample at or above any of them stops new launches;
+/// while IO pressure falls, the dispatcher still starts a few.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pressure {
