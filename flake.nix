@@ -23,7 +23,7 @@
             }
           ];
         };
-      exampleConfig = system: (exampleHost system).config.environment.etc."gh-runner/config.json".source;
+      exampleConfig = system: (exampleHost system).config.environment.etc."ephemeral-runner/config.json".source;
     in
     {
       lib = import ./nix/lib.nix { inherit lib; };
@@ -40,6 +40,7 @@
           cfg = (exampleHost pkgs.stdenv.hostPlatform.system).config.services.ephemeral-runner;
           slot = "gh-runner-slot";
         };
+        acceptance = pkgs.testers.runNixOSTest (import ./nix/tests/acceptance.nix { inherit self; });
       });
 
       packages = forAll (pkgs: {

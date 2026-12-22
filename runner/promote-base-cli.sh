@@ -3,7 +3,7 @@
 #   gh-runner-promote-base <state dir>/base-cli.<version>
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 NEW="$1"; BASE="$ROOT/base-cli"
 [ -x "$NEW/opt/actions-runner/run.sh" ] || { echo "not a base-cli: $NEW" >&2; exit 1; }
 ln -sfn "$NEW" "$BASE.tmp" && mv -T "$BASE.tmp" "$BASE"

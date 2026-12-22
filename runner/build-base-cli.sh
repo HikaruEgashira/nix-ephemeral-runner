@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Builds a new CLI base rootfs version (Ubuntu 24.04 with the tools of GitHub-hosted images that CI
-# commonly needs, Docker, and the Actions runner) and makes it current. Jobs run as `runner` (uid 1001).
+# commonly needs, Docker, and the Actions runner) and writes its path to BASE_CLI_OUT. Jobs run as `runner` (uid 1001).
 # Docker Engine runs per job (job-entry.sh), so every path a job passes to `docker run -v` just works.
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 JOB_FILES="${GH_RUNNER_JOB_FILES:?set by the package}"
 export SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1
 NEW="$ROOT/base-cli.$(date +%Y%m%d%H%M%S)"
 trap 'rm -rf "$NEW" "$NEW.inputs"' ERR
 
-# debootstrap cannot pass wget options; short timeouts and retries go through WGETRC.
+# debootstrap cannot pass wget options; short timeouts and retries go through WGETRC. wget tries every
+# address of the archive in turn, so without an IPv6 route its 12 IPv6 addresses cost 3 minutes per package.
 WGETRC="$(mktemp)"; export WGETRC
-printf 'connect_timeout = 15\nread_timeout = 20\ntries = 6\nwaitretry = 2\nretry_connrefused = on\n' > "$WGETRC"
-debootstrap --variant=minbase --components=main,universe \
+printf 'prefer_family = IPv4\nconnect_timeout = 15\nread_timeout = 20\ntries = 6\nwaitretry = 2\nretry_connrefused = on\n' > "$WGETRC"
+# The archive is plain HTTP: refuse it unless the Release file is signed with the Ubuntu archive key
+# (F6EC B376 2474 EDA9 D21B  7022 8719 20D1 991B C93C). apt in the new root checks its own downloads.
+debootstrap --keyring="${GH_RUNNER_UBUNTU_KEYRING:?set by the package}" --force-check-gpg \
+  --variant=minbase --components=main,universe \
   --include=ca-certificates,curl,gnupg,sudo,locales,tzdata \
   noble "$NEW" http://archive.ubuntu.com/ubuntu
 rm -f "$WGETRC"; unset WGETRC
@@ -72,6 +76,9 @@ curl -fsSL -o /tmp/awscli.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_
 unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscli.zip
 '
 
+# Host-specific additions (services.ephemeral-runner.base.extraSetup).
+if [ -s /etc/ephemeral-runner/base-extra.sh ]; then in_root "$(cat /etc/ephemeral-runner/base-extra.sh)"; fi
+
 RV=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/actions/runner/releases/latest | sed 's#.*/tag/v##')
 [[ "$RV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "runner version not found: $RV" >&2; exit 1; }
 mkdir -p "$NEW/opt/actions-runner"
@@ -97,5 +104,5 @@ EOF
 
 printf '%s\n' "${BASE_INPUTS:-unknown}" > "$NEW.inputs"
 trap - ERR
-gh-runner-promote-base "$NEW"
-echo "base-cli ready (runner v$RV)"
+printf '%s\n' "$NEW" > "${BASE_CLI_OUT:?}"
+echo "base-cli candidate $NEW (runner v$RV)"

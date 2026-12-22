@@ -62,6 +62,9 @@ pub struct Memory {
     pub budget_gib: f64,
     #[serde(rename = "floorGiB")]
     pub floor_gib: f64,
+    /// The slice's `MemoryHigh`: the ceiling for its working set plus the expected growth.
+    #[serde(rename = "highGiB")]
+    pub high_gib: f64,
     /// Seconds after start during which a unit counts as its full increment.
     pub warmup_sec: u64,
     pub shared_warmup_sec: u64,
@@ -85,6 +88,16 @@ pub struct Limits {
     pub jit_parallelism: u32,
     /// Fraction of the dedicated CPUs one non-priority repository may hold while others wait.
     pub repo_cpu_share: f64,
+    /// Seconds after which a waiting job goes before newer ones and keeps its place when it does not fit.
+    pub head_wait_sec: u64,
+}
+
+/// Five-minute admission metrics of one label, shown read-only to the jobs of `repos`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Metrics {
+    pub label: String,
+    pub repos: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,6 +142,7 @@ pub struct Config {
     pub owners: Vec<String>,
     pub priority_repos: Vec<String>,
     pub branch_caps: Vec<BranchCap>,
+    pub metrics: Option<Metrics>,
     pub slice: String,
     pub unit_prefix: String,
     pub broker: Broker,
@@ -169,6 +183,12 @@ impl Config {
 
     pub fn size(&self, label: &str) -> Option<&Size> {
         self.sizes.iter().find(|s| s.label == label)
+    }
+
+    /// The size a unit name stands for (units adopted without a saved label).
+    pub fn size_of_unit(&self, unit: &str) -> Option<&Size> {
+        let (kind, vcpu, _) = parse_unit_name(&self.unit_prefix, unit)?;
+        self.sizes.iter().find(|s| s.kind == kind && s.vcpu == vcpu)
     }
 
     pub fn serves(&self, repo: &str) -> bool {
@@ -273,6 +293,9 @@ pub struct JobEvent {
     pub label: String,
     pub branch: String,
     pub runner_name: String,
+    /// GitHub's `created_at` and `started_at`, as sent.
+    pub created: String,
+    pub started: String,
 }
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -324,6 +347,8 @@ pub fn parse_event(body: &str) -> Option<JobEvent> {
         label: label.to_string(),
         branch: text(job.get("head_branch").unwrap_or(&Value::Null), 1024),
         runner_name: text(job.get("runner_name").unwrap_or(&Value::Null), 256),
+        created: text(job.get("created_at").unwrap_or(&Value::Null), 40),
+        started: text(job.get("started_at").unwrap_or(&Value::Null), 40),
     })
 }
 

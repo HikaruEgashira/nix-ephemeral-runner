@@ -3,20 +3,37 @@
 //!   gh-runner-dispatcher run --config <config.json>
 //!   gh-runner-dispatcher check-config <config.json>
 //!   gh-runner-dispatcher plan --config <config.json> --state <queue.json>
+//!   gh-runner-dispatcher slot-test --config <config.json> --script <slot-test.sh> --base <base-cli> [--kind gui]
 //!
 //! `plan` prints what `run` would start now from a saved queue and the live
-//! host sample, without calling AWS (used by the NixOS VM test).
+//! host sample, without calling AWS (used by the NixOS VM test). `slot-test`
+//! starts a slot exactly like a job, but runs the acceptance test in it.
 
-use gh_runner_core::{parse_unit_name, protocol, unit_name, Config};
-use gh_runner_dispatcher::aws::{self, now_secs, Aws};
+use gh_runner_core::{parse_unit_name, protocol, Action, Config, JobEvent, Kind};
+use gh_runner_dispatcher::aws::{self, now_secs, parse_rfc3339, Aws};
+use gh_runner_dispatcher::metrics::{block, Metrics, Observation, Start};
 use gh_runner_dispatcher::pool::{self, Sample};
+use gh_runner_dispatcher::select::{select, Head, Pick};
 use gh_runner_dispatcher::state::{key, Runner, State};
-use gh_runner_dispatcher::{live_units, unit_command};
-use std::collections::BTreeSet;
+use gh_runner_dispatcher::{live_units, parse_cpus, unit_command};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A runner nothing picked up is stopped after this many seconds.
+const IDLE_TIMEOUT: u64 = 600;
+const RUNNER_POLL: u64 = 30;
+/// A queued job without events is checked with the broker this often.
+const STALE_CHECK: u64 = 300;
+/// A job behind `needs` is announced before the API reports it queued: retry a 409 this long.
+const NOT_QUEUED_GRACE: u64 = 180;
+/// Scheduling returns to the queue after this long, however many jobs wait.
+const ROUND: Duration = Duration::from_secs(10);
+const SQS_BATCH: usize = 10;
+const METRICS_FILE: &str = "/run/gh-runner-metrics/2vcpu.json";
 
 fn log(event: &str, fields: serde_json::Value) {
     let mut line = serde_json::json!({ "event": event });
@@ -24,6 +41,12 @@ fn log(event: &str, fields: serde_json::Value) {
         line.extend(fields.clone());
     }
     println!("{line}");
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn load_config(path: &str) -> Result<Config, String> {
@@ -64,11 +87,28 @@ fn env_line(k: &str, v: &str) -> bool {
         && !v.contains('\n')
 }
 
+/// Runs `work` for every item at once and returns the results in order.
+fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = items.iter().map(|i| scope.spawn(|| work(i))).collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().expect("worker panicked"))
+            .collect()
+    })
+}
+
 struct Dispatcher {
     config: Config,
     aws: Aws,
     state: State,
     state_path: PathBuf,
+    head: Option<Head>,
+    metrics: Option<Metrics>,
+    blocks: BTreeSet<&'static str>,
+    sample: Sample,
+    checked: u64,
+    reported: u64,
 }
 
 impl Dispatcher {
@@ -97,7 +137,66 @@ impl Dispatcher {
         })
     }
 
-    /// Forgets runners whose unit has ended and deletes their registration.
+    /// Takes over the jobs a previous dispatcher started: their CPUs and memory stay reserved. A
+    /// unit without a record counts as busy until it ends.
+    fn adopt(&mut self) -> Result<(), String> {
+        let live = self.live().ok_or("cannot list the running jobs")?;
+        self.state.runners.retain(|unit, _| live.contains(unit));
+        let now = now_secs();
+        for unit in live {
+            let Some((kind, _, _)) = parse_unit_name(&self.config.unit_prefix, &unit) else {
+                continue;
+            };
+            let out = Command::new("systemctl")
+                .args(["show", &unit, "-p", "AllowedCPUs", "--value"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let cpus = parse_cpus(String::from_utf8_lossy(&out.stdout).trim());
+            let runner = self
+                .state
+                .runners
+                .entry(unit.clone())
+                .or_insert_with(|| Runner {
+                    unit: unit.clone(),
+                    repo: String::new(),
+                    label: String::new(),
+                    branch: String::new(),
+                    kind,
+                    runner_id: 0,
+                    started: now,
+                    cpus: Vec::new(),
+                    busy: true,
+                    job_id: 0,
+                    polled: now,
+                });
+            runner.cpus = cpus;
+            log(
+                "adopted",
+                serde_json::json!({ "unit": unit, "repo": runner.repo, "busy": runner.busy }),
+            );
+        }
+        Ok(())
+    }
+
+    fn release(&self, runner: &Runner) {
+        if runner.runner_id == 0 {
+            return;
+        }
+        let request = protocol::Request::Release {
+            repo: &runner.repo,
+            runner_id: runner.runner_id,
+        };
+        match self.aws.call::<serde_json::Value>(&request) {
+            Ok(_) | Err(aws::Error::Status(400..=499, _)) => {}
+            Err(e) => log(
+                "release_failed",
+                serde_json::json!({ "unit": runner.unit, "error": e.to_string() }),
+            ),
+        }
+    }
+
+    /// Forgets runners whose unit has ended. GitHub removes the registration of an ephemeral runner
+    /// that took a job; one that ended without is deleted here.
     fn reap(&mut self) {
         let Some(live) = self.live() else {
             return;
@@ -109,187 +208,427 @@ impl Dispatcher {
             .filter(|r| !live.contains(&r.unit))
             .cloned()
             .collect();
-        for runner in gone {
-            match self
-                .aws
-                .call::<serde_json::Value>(&protocol::Request::Release {
-                    repo: &runner.repo,
-                    runner_id: runner.runner_id,
-                }) {
-                Ok(_) | Err(aws::Error::Status(400..=499, _)) => {
-                    self.state.runners.remove(&runner.unit);
-                    log("reaped", serde_json::json!({ "unit": runner.unit }));
-                }
-                Err(e) => log(
-                    "release_failed",
-                    serde_json::json!({ "unit": runner.unit, "error": e.to_string() }),
-                ),
-            }
+        for runner in &gone {
+            self.state.runners.remove(&runner.unit);
         }
+        let unused: Vec<Runner> = gone.into_iter().filter(|r| !r.busy).collect();
+        parallel(&unused, |r| self.release(r));
     }
 
-    fn schedule(&mut self) {
+    /// Asks the broker about runners that have not picked up a job, and stops those nobody uses.
+    fn poll_idle(&mut self) {
         let now = now_secs();
-        let path = std::env::var("PATH").unwrap_or_default();
-        let mut launched = 0;
-        for candidate in self.state.candidates(&self.config, now) {
-            if launched >= self.config.limits.jit_parallelism * 4 {
-                break;
+        let due: Vec<Runner> = self
+            .state
+            .runners
+            .values()
+            .filter(|r| !r.busy && now.saturating_sub(r.polled) >= RUNNER_POLL)
+            .cloned()
+            .collect();
+        let states = parallel(&due, |r| {
+            if r.runner_id == 0 {
+                return Some(false);
             }
-            let Some(size) = self.config.size(&candidate.label).cloned() else {
+            let request = protocol::Request::Runner {
+                repo: &r.repo,
+                runner_id: r.runner_id,
+            };
+            let reply = self.aws.call::<protocol::RunnerStatus>(&request);
+            reply.ok().map(|s| s.busy)
+        });
+        for (runner, busy) in due.iter().zip(states) {
+            let Some(entry) = self.state.runners.get_mut(&runner.unit) else {
                 continue;
             };
-            let sample = Sample::read();
-            let others = self
-                .state
-                .pending
-                .values()
-                .any(|p| p.repo != candidate.repo);
-            let runners: Vec<&Runner> = self.state.runners.values().collect();
-            let cpus = match pool::admit(
-                &self.config,
-                &runners,
-                &sample,
-                &size,
-                &candidate.repo,
-                &candidate.branch,
-                others,
-                now,
-            ) {
-                Ok(cpus) => cpus,
-                Err(refusal) => {
-                    log(
-                        "wait",
-                        serde_json::json!({ "repo": candidate.repo, "job_id": candidate.job_id, "reason": format!("{refusal:?}") }),
-                    );
-                    continue;
-                }
-            };
-            let unit = unit_name(&self.config.unit_prefix, size.kind, size.vcpu, random_id());
-            let k = key(&candidate.repo, candidate.job_id);
-            let request = protocol::Request::Jit {
-                repo: &candidate.repo,
-                job_id: candidate.job_id,
-                label: &candidate.label,
-                name: &unit,
-                retry: candidate.attempts > 0,
-            };
-            let jit: protocol::Jit = match self.aws.call(&request) {
-                Ok(jit) => jit,
-                Err(aws::Error::Status(409, body)) => {
-                    // No longer queued (or a closed attempt): drop it.
-                    self.state.pending.remove(&k);
-                    log(
-                        "not_queued",
-                        serde_json::json!({ "key": k, "detail": body }),
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    self.state.defer(&k, now);
-                    log(
-                        "jit_failed",
-                        serde_json::json!({ "key": k, "error": e.to_string() }),
-                    );
-                    continue;
-                }
-            };
-            let owner = candidate
-                .repo
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            self.state.runners.insert(
-                unit.clone(),
-                Runner {
-                    unit: unit.clone(),
-                    repo: candidate.repo.clone(),
-                    label: candidate.label.clone(),
-                    branch: candidate.branch.clone(),
-                    kind: size.kind,
-                    runner_id: jit.runner_id,
-                    started: now,
-                    cpus: cpus.clone(),
-                    busy: false,
-                },
-            );
-            // The registration exists from here on; persist it before starting the unit.
-            if let Err(e) = self.save() {
-                log("save_failed", serde_json::json!({ "error": e }));
+            entry.polled = now;
+            entry.busy = busy.unwrap_or(false);
+            if busy != Some(false) || now.saturating_sub(runner.started) <= IDLE_TIMEOUT {
+                continue;
             }
-            let mut env = jit.env.clone();
-            env.insert(
-                "ACTIONS_RUNNER_INPUT_JITCONFIG".into(),
-                jit.encoded_jit_config.clone(),
-            );
-            let content: String = env
-                .iter()
-                .filter(|(k, v)| env_line(k, v))
-                .map(|(k, v)| format!("{k}={v}\n"))
-                .collect();
-            let secret = Path::new(&self.config.paths.run_dir).join(format!("{unit}.env"));
-            let started = write_secret(&secret, &content)
-                .map_err(|e| e.to_string())
-                .and_then(|()| {
-                    let cmd = unit_command(&self.config, &size, &unit, &cpus, &owner, &path);
-                    let status = Command::new(&cmd[0])
-                        .args(&cmd[1..])
-                        .status()
-                        .map_err(|e| e.to_string())?;
-                    if status.success() {
-                        Ok(())
-                    } else {
-                        Err(format!("systemd-run exited with {status}"))
+            log("idle_timeout", serde_json::json!({ "unit": runner.unit }));
+            // The reservation stays until systemd reports the unit gone.
+            let _ = Command::new("systemctl")
+                .args(["stop", "--no-block", &runner.unit])
+                .status();
+        }
+    }
+
+    /// Drops queued jobs whose events were lost: only the broker can tell that they have ended.
+    fn drop_stale(&mut self) {
+        let now = now_secs();
+        if now.saturating_sub(self.checked) < 60 {
+            return;
+        }
+        self.checked = now;
+        let mut by_repo: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for p in self.state.pending.values() {
+            if now.saturating_sub(p.checked.max(p.first_seen)) > STALE_CHECK {
+                by_repo.entry(p.repo.clone()).or_default().push(p.job_id);
+            }
+        }
+        for (repo, ids) in by_repo {
+            for job_ids in ids.chunks(50) {
+                let request = protocol::Request::Jobs {
+                    repo: &repo,
+                    job_ids,
+                };
+                let jobs = match self.aws.call::<protocol::Jobs>(&request) {
+                    Ok(reply) => reply.jobs,
+                    Err(e) => {
+                        log(
+                            "jobs_failed",
+                            serde_json::json!({ "repo": repo, "error": e.to_string() }),
+                        );
+                        continue;
                     }
-                });
-            match started {
-                Ok(()) => {
-                    launched += 1;
-                    log(
-                        "started",
-                        serde_json::json!({ "unit": unit, "repo": candidate.repo, "job_id": candidate.job_id, "label": candidate.label }),
-                    );
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&secret);
-                    self.state.defer(&k, now);
-                    // The unit never ran; reap releases the registration.
-                    log(
-                        "start_failed",
-                        serde_json::json!({ "unit": unit, "error": e }),
-                    );
+                };
+                for id in job_ids {
+                    let k = key(&repo, *id);
+                    match jobs.get(&id.to_string()).map(String::as_str) {
+                        Some("in_progress" | "completed" | "gone") => {
+                            self.state.pending.remove(&k);
+                            self.state.finished.insert(k, now);
+                        }
+                        Some("queued") => {
+                            if let Some(p) = self.state.pending.get_mut(&k) {
+                                p.checked = now;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
 
-    fn run(&mut self) -> Result<(), String> {
+    fn refuse(&mut self, pick: &Pick, error: &aws::Error) {
+        let k = key(&pick.job.repo, pick.job.job_id);
+        let now = now_secs();
+        let young = now.saturating_sub(pick.job.first_seen) < NOT_QUEUED_GRACE;
+        let status = match error {
+            aws::Error::Status(code, _) => Some(*code),
+            aws::Error::Other(_) => None,
+        };
+        let early = young && status == Some(409) && error.to_string().contains("is not queued");
+        if early {
+            if let Some(p) = self.state.pending.get_mut(&k) {
+                p.not_before = now + 10;
+            }
+        } else if matches!(status, Some(400 | 403 | 409)) {
+            self.state.pending.remove(&k);
+            self.state.finished.insert(k.clone(), now);
+        } else {
+            self.state.defer(&k, now);
+        }
+        log(
+            "jit_refused",
+            serde_json::json!({ "job": k, "retry": self.state.pending.contains_key(&k), "error": error.to_string() }),
+        );
+    }
+
+    fn launch(&self, pick: &Pick, jit: &protocol::Jit, path: &str) -> Result<(), String> {
+        let runner = &pick.runner;
+        let size = self
+            .config
+            .size(&runner.label)
+            .ok_or("label is not configured")?;
+        let mut env = jit.env.clone();
+        env.insert(
+            "ACTIONS_RUNNER_INPUT_JITCONFIG".into(),
+            jit.encoded_jit_config.clone(),
+        );
+        let content: String = env
+            .iter()
+            .filter(|(k, v)| env_line(k, v))
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect();
+        let secret = Path::new(&self.config.paths.run_dir).join(format!("{}.env", runner.unit));
+        write_secret(&secret, &content).map_err(|e| e.to_string())?;
+        let cmd = unit_command(
+            &self.config,
+            size,
+            &runner.unit,
+            &runner.cpus,
+            &runner.repo,
+            path,
+        );
+        let status = Command::new(&cmd[0]).args(&cmd[1..]).status();
+        match status {
+            Ok(status) if status.success() => Ok(()),
+            other => {
+                let _ = std::fs::remove_file(&secret);
+                Err(format!("systemd-run: {other:?}"))
+            }
+        }
+    }
+
+    /// Starts runners in batches of `jit_parallelism` until nothing more fits. Returns whether jobs
+    /// that might fit are left for the next round.
+    fn schedule(&mut self) -> Result<bool, String> {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let parallelism = self.config.limits.jit_parallelism.max(1) as usize;
+        let base = Path::new(&self.config.paths.state_dir).join("base-cli");
+        let mut tried = BTreeSet::new();
+        let begin = Instant::now();
         loop {
-            match self.aws.receive(20) {
-                Ok((events, entries)) => {
-                    let now = now_secs();
-                    for event in &events {
-                        self.state.apply(&self.config, event, now);
+            self.blocks.clear();
+            self.sample = Sample::read(&self.config, &self.state.runners);
+            if !base.exists() {
+                return Ok(false); // The first base is still being built.
+            }
+            let now = now_secs();
+            let out = select(
+                &self.config,
+                &self.state,
+                &self.sample,
+                &mut self.head,
+                &tried,
+                parallelism,
+                now,
+                random_id,
+            );
+            self.blocks
+                .extend(out.refused.iter().map(|(_, r)| block(r)));
+            if out.held > 0 {
+                self.blocks.insert("blockHeadMs");
+            }
+            self.report(&out.refused, out.held, now);
+            if out.picks.is_empty() {
+                return Ok(false);
+            }
+            for pick in &out.picks {
+                tried.insert(key(&pick.job.repo, pick.job.job_id));
+                let unit = pick.runner.unit.clone();
+                self.state.runners.insert(unit, pick.runner.clone());
+            }
+            let clock = Instant::now();
+            let replies = parallel(&out.picks, |pick| {
+                self.aws.call::<protocol::Jit>(&protocol::Request::Jit {
+                    repo: &pick.job.repo,
+                    job_id: pick.job.job_id,
+                    label: &pick.job.label,
+                    name: &pick.runner.unit,
+                    retry: pick.job.attempts > 0,
+                })
+            });
+            let jit_ms = clock.elapsed().as_millis() as u64;
+            let mut ready = Vec::new();
+            for (pick, reply) in out.picks.into_iter().zip(replies) {
+                match reply {
+                    Ok(jit) => {
+                        if let Some(r) = self.state.runners.get_mut(&pick.runner.unit) {
+                            r.runner_id = jit.runner_id;
+                        }
+                        self.state
+                            .launched(&key(&pick.job.repo, pick.job.job_id), now_secs());
+                        ready.push((pick, jit));
                     }
-                    self.save()?;
-                    match self.aws.acknowledge(entries) {
-                        Ok(0) => {}
-                        Ok(failed) => log("ack_partial", serde_json::json!({ "failed": failed })),
-                        Err(e) => log("ack_failed", serde_json::json!({ "error": e.to_string() })),
+                    Err(e) => {
+                        self.state.runners.remove(&pick.runner.unit);
+                        self.refuse(&pick, &e);
                     }
                 }
+            }
+            // The registrations exist from here on: record them before the units start.
+            self.save()?;
+            let results = parallel(&ready, |(pick, jit)| self.launch(pick, jit, &path));
+            for ((pick, _), result) in ready.iter().zip(results) {
+                let unit = &pick.runner.unit;
+                match result {
+                    Ok(()) => log(
+                        "started",
+                        serde_json::json!({ "unit": unit, "repo": pick.job.repo, "job_id": pick.job.job_id, "label": pick.job.label,
+                            "cpus": pick.runner.cpus, "waited": now_secs().saturating_sub(pick.job.first_seen), "jit_ms": jit_ms }),
+                    ),
+                    Err(e) => {
+                        let k = key(&pick.job.repo, pick.job.job_id);
+                        self.state.defer(&k, now_secs());
+                        // `reap` frees the reservation and the registration once no unit is left.
+                        log(
+                            "start_failed",
+                            serde_json::json!({ "unit": unit, "error": e }),
+                        );
+                    }
+                }
+            }
+            if begin.elapsed() >= ROUND || tried.len() >= 4 * parallelism {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Why jobs wait, at most every 30 seconds.
+    fn report(
+        &mut self,
+        refused: &[(gh_runner_dispatcher::state::Pending, pool::Refusal)],
+        held: usize,
+        now: u64,
+    ) {
+        if (refused.is_empty() && held == 0) || now.saturating_sub(self.reported) < 30 {
+            return;
+        }
+        self.reported = now;
+        let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, r) in refused {
+            *reasons.entry(format!("{r:?}")).or_default() += 1;
+        }
+        let oldest = self.state.pending.values().map(|p| p.first_seen).min();
+        log(
+            "waiting",
+            serde_json::json!({ "pending": self.state.pending.len(), "oldest": oldest.map(|t| now.saturating_sub(t)), "held": held,
+                "runners": self.state.runners.len(), "reasons": reasons, "head": self.head.as_ref().map(|h| &h.key),
+                "slice_gib": self.sample.slice_gib, "available_gib": self.sample.mem_available_gib, "io": self.sample.io_full_avg10 }),
+        );
+    }
+
+    /// Notes when jobs of the measured label start, before `apply` forgets when they were received.
+    fn note_starts(&mut self, events: &[JobEvent]) {
+        let (Some(metrics), Some(shown)) = (&mut self.metrics, &self.config.metrics) else {
+            return;
+        };
+        for event in events {
+            let k = key(&event.repo, event.job_id);
+            let runner = self.state.runners.get(&event.runner_name);
+            let (Some(runner), Some(started)) = (runner, parse_rfc3339(&event.started)) else {
+                continue;
+            };
+            if event.action == Action::Queued
+                || event.label != shown.label
+                || runner.repo != event.repo
+                || runner.busy
+            {
+                continue;
+            }
+            metrics.start(Start {
+                started: started * 1000,
+                created: parse_rfc3339(&event.created).map(|t| t * 1000),
+                received: self.state.pending.get(&k).map(|p| p.first_seen * 1000),
+                launched: runner.started * 1000,
+            });
+        }
+    }
+
+    fn observe(&mut self) {
+        let (Some(metrics), Some(shown)) = (&mut self.metrics, &self.config.metrics) else {
+            return;
+        };
+        let now = now_ms();
+        let runners: Vec<&Runner> = self.state.runners.values().collect();
+        let measured = |busy: bool| {
+            let of = |r: &&&Runner| r.label == shown.label && r.busy == busy;
+            runners.iter().filter(of).count() as u64
+        };
+        let pending = self
+            .state
+            .pending
+            .values()
+            .filter(|p| p.label == shown.label);
+        let mib = |gib: f64| (gib.max(0.0) * 1024.0).ceil() as u64;
+        let bp = |percent: f64| (percent * 100.0).round() as u64;
+        let warm = pool::warming_gib(&self.config, &runners, &self.sample, now / 1000);
+        let mut gauges = BTreeMap::from([
+            (
+                "reservedMiB",
+                mib(pool::reserved_gib(&self.config, &runners)),
+            ),
+            ("warmMiB", mib(warm)),
+            (
+                "agentPeak",
+                runners.iter().filter(|r| r.kind == Kind::Agent).count() as u64,
+            ),
+            ("sharedCap", u64::from(self.config.limits.shared_max)),
+        ]);
+        gauges.extend(self.sample.slice_gib.map(|v| ("usedMiB", mib(v))));
+        gauges.extend(self.sample.cpu_some_avg10.map(|v| ("cpuPsiBp", bp(v))));
+        gauges.extend(
+            self.sample
+                .memory_full_avg10
+                .map(|v| ("memoryPsiBp", bp(v))),
+        );
+        gauges.extend(self.sample.io_full_avg10.map(|v| ("ioPsiBp", bp(v))));
+        let events = Path::new("/sys/fs/cgroup")
+            .join(&self.config.slice)
+            .join("memory.events");
+        let oom_kills = std::fs::read_to_string(events).ok().and_then(|text| {
+            text.lines()
+                .find_map(|l| l.strip_prefix("oom_kill ")?.parse().ok())
+        });
+        let seen = Observation {
+            queued: pending.clone().count() as u64,
+            oldest_ms: pending
+                .filter_map(|p| now.checked_sub(p.created.unwrap_or(p.first_seen) * 1000))
+                .max(),
+            starting: measured(false),
+            running: measured(true),
+            blocks: self.blocks.clone(),
+            gauges,
+            oom_kills,
+        };
+        if let Err(e) = metrics.observe(now, seen) {
+            log(
+                "metrics_failed",
+                serde_json::json!({ "error": e.to_string() }),
+            );
+        }
+    }
+
+    /// Receives up to two batches. Messages are deleted only after the queue is saved.
+    fn receive(&mut self, wait: u32) -> Result<bool, String> {
+        for wait in [wait, 0] {
+            let (events, entries) = match self.aws.receive(wait) {
+                Ok(batch) => batch,
                 Err(e) => {
                     log(
                         "receive_failed",
                         serde_json::json!({ "error": e.to_string() }),
                     );
                     // Back off without a busy loop; SQS long polling normally paces us.
-                    std::thread::park_timeout(std::time::Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_secs(5));
+                    return Ok(false);
                 }
+            };
+            let full = entries.len() == SQS_BATCH;
+            if entries.is_empty() {
+                return Ok(false);
             }
+            self.note_starts(&events);
+            for event in &events {
+                self.state.apply(&self.config, event, now_secs());
+            }
+            self.save()?;
+            match self.aws.acknowledge(entries) {
+                Ok(0) => {}
+                Ok(failed) => log("ack_partial", serde_json::json!({ "failed": failed })),
+                Err(e) => log("ack_failed", serde_json::json!({ "error": e.to_string() })),
+            }
+            if !full {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        self.adopt()?;
+        self.save()?;
+        log(
+            "ready",
+            serde_json::json!({ "pending": self.state.pending.len(), "runners": self.state.runners.len() }),
+        );
+        let mut more = false;
+        loop {
+            // Room appears when a job ends, which no event announces: poll briefly while jobs wait.
+            let wait = match (more, self.state.pending.is_empty()) {
+                (true, _) => 0,
+                (false, false) => 1,
+                (false, true) => 20,
+            };
+            let backlog = self.receive(wait)?;
             self.reap();
-            self.schedule();
+            self.poll_idle();
+            self.drop_stale();
+            more = self.schedule()? || backlog;
+            self.observe();
             self.save()?;
         }
     }
@@ -297,80 +636,121 @@ impl Dispatcher {
 
 fn plan(config: &Config, state: &State) -> serde_json::Value {
     let now = now_secs();
-    let sample = Sample::read();
-    let mut runners: Vec<Runner> = state.runners.values().cloned().collect();
-    let mut decisions = Vec::new();
-    for candidate in state.candidates(config, now) {
-        let Some(size) = config.size(&candidate.label) else {
-            continue;
-        };
-        let refs: Vec<&Runner> = runners.iter().collect();
-        let others = state.pending.values().any(|p| p.repo != candidate.repo);
-        match pool::admit(config, &refs, &sample, size, &candidate.repo, &candidate.branch, others, now) {
-            Ok(cpus) => {
-                decisions.push(serde_json::json!({ "job_id": candidate.job_id, "label": candidate.label, "start": true, "cpus": cpus }));
-                runners.push(Runner {
-                    unit: format!("planned-{}", candidate.job_id),
-                    repo: candidate.repo.clone(),
-                    label: candidate.label.clone(),
-                    branch: candidate.branch.clone(),
-                    kind: size.kind,
-                    runner_id: 0,
-                    started: now,
-                    cpus,
-                    busy: false,
-                });
-            }
-            Err(refusal) => decisions.push(serde_json::json!({ "job_id": candidate.job_id, "label": candidate.label, "start": false, "reason": format!("{refusal:?}") })),
-        }
+    let sample = Sample::read(config, &state.runners);
+    let out = select(
+        config,
+        state,
+        &sample,
+        &mut None,
+        &BTreeSet::new(),
+        usize::MAX,
+        now,
+        random_id,
+    );
+    let started = out.picks.iter().map(|p| {
+        serde_json::json!({ "job_id": p.job.job_id, "label": p.job.label, "start": true, "cpus": p.runner.cpus })
+    });
+    let refused = out.refused.iter().map(|(job, r)| {
+        serde_json::json!({ "job_id": job.job_id, "label": job.label, "start": false, "reason": format!("{r:?}") })
+    });
+    serde_json::json!({ "decisions": started.chain(refused).collect::<Vec<_>>() })
+}
+
+/// Runs the acceptance test in a slot assembled by the same code as a job's.
+fn slot_test(config: &Config, script: &str, base: &str, kind: Kind) -> Result<(), String> {
+    let size = config
+        .sizes
+        .iter()
+        .filter(|s| s.kind == kind)
+        .min_by_key(|s| s.vcpu)
+        .ok_or("no such kind configured")?;
+    let id = random_id() & 0xffff;
+    let unit = format!(
+        "{}-{}-{}c-sync{id:04x}",
+        config.unit_prefix,
+        kind.as_str(),
+        size.vcpu
+    );
+    let cpus = &config.cpus[..size.vcpu as usize];
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut cmd = unit_command(config, size, &unit, cpus, "slot-test/slot-test", &path);
+    let slot = cmd.len() - 3;
+    cmd.splice(
+        slot..slot,
+        [
+            "--wait".to_string(),
+            "--pipe".into(),
+            format!("--setenv=SLOT_TEST_SCRIPT={script}"),
+            format!("--setenv=SLOT_BASE_CLI={base}"),
+        ],
+    );
+    let status = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the slot test failed ({status})"))
     }
-    serde_json::json!({ "decisions": decisions })
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let config = || load_config(&arg(args, "--config").ok_or("--config is required")?);
+    match args.get(1).map(String::as_str) {
+        Some("check-config") => {
+            let c = load_config(args.get(2).ok_or("usage: check-config <file>")?)?;
+            println!(
+                "{} sizes, {} cpus, budget {} GiB",
+                c.sizes.len(),
+                c.cpus.len(),
+                c.memory.budget_gib
+            );
+            Ok(())
+        }
+        Some("plan") => {
+            let state = arg(args, "--state").ok_or("--state is required")?;
+            println!("{}", plan(&config()?, &State::load(Path::new(&state))));
+            Ok(())
+        }
+        Some("slot-test") => {
+            let kind = match arg(args, "--kind").as_deref() {
+                None | Some("cli") => Kind::Cli,
+                Some("gui") => Kind::Gui,
+                Some(other) => return Err(format!("unknown kind {other}")),
+            };
+            let script = arg(args, "--script").ok_or("--script is required")?;
+            let base = arg(args, "--base").ok_or("--base is required")?;
+            slot_test(&config()?, &script, &base, kind)
+        }
+        Some("run") => {
+            let config = config()?;
+            std::fs::create_dir_all(&config.paths.run_dir).map_err(|e| e.to_string())?;
+            let state_path = Path::new(&config.paths.run_dir).join("queue.json");
+            let mut dispatcher = Dispatcher {
+                aws: Aws::new(config.broker.clone()),
+                state: State::load(&state_path),
+                state_path,
+                head: None,
+                metrics: config
+                    .metrics
+                    .as_ref()
+                    .map(|_| Metrics::new(Path::new(METRICS_FILE), now_ms())),
+                blocks: BTreeSet::new(),
+                sample: Sample::default(),
+                checked: 0,
+                reported: 0,
+                config,
+            };
+            dispatcher.run()
+        }
+        _ => Err("usage: gh-runner-dispatcher run|plan|slot-test|check-config ...".into()),
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let result = match args.get(1).map(String::as_str) {
-        Some("check-config") => args
-            .get(2)
-            .ok_or_else(|| "usage: check-config <file>".to_string())
-            .and_then(|p| load_config(p))
-            .map(|c| {
-                println!(
-                    "{} sizes, {} cpus, budget {} GiB",
-                    c.sizes.len(),
-                    c.cpus.len(),
-                    c.memory.budget_gib
-                );
-            }),
-        Some("plan") => (|| {
-            let config = load_config(&arg(&args, "--config").ok_or("--config is required")?)?;
-            let state = State::load(Path::new(
-                &arg(&args, "--state").ok_or("--state is required")?,
-            ));
-            println!("{}", plan(&config, &state));
-            Ok(())
-        })(),
-        Some("run") => (|| {
-            let config = load_config(&arg(&args, "--config").ok_or("--config is required")?)?;
-            std::fs::create_dir_all(&config.paths.run_dir).map_err(|e| e.to_string())?;
-            let state_path = Path::new(&config.paths.run_dir).join("queue.json");
-            let mut state = State::load(&state_path);
-            // Units of a previous dispatcher keep running; drop names that are not ours.
-            state
-                .runners
-                .retain(|unit, _| parse_unit_name(&config.unit_prefix, unit).is_some());
-            let aws = Aws::new(config.broker.clone());
-            let mut dispatcher = Dispatcher {
-                config,
-                aws,
-                state,
-                state_path,
-            };
-            dispatcher.run()
-        })(),
-        _ => Err("usage: gh-runner-dispatcher run|plan|check-config ...".to_string()),
-    };
-    match result {
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("gh-runner-dispatcher: {e}");

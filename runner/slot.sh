@@ -14,7 +14,7 @@
 # processes or sysctls.
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 JOB_FILES="${GH_RUNNER_JOB_FILES:?set by the package}"
 FAST_ENTRY="${GH_RUNNER_FAST_ENTRY:?set by the package}"
 export SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1   # the host is cgroup v2 only
@@ -109,7 +109,7 @@ ARGS=(-q -D "$S/root" --register=no --keep-unit --as-pid2 --link-journal=no
       --setenv=GH_JOB_IF="gc$ID" --setenv=GH_JOB_ADDR="$JOB_ADDR" --setenv=GH_JOB_GW="$JOB_GW"
       # runc needs an unmasked sysfs in the job's mount namespace to mount sysfs into containers.
       --bind-ro="$S/sysfs:/run/gh-sysfs"
-      --resolv-conf=off --bind-ro=/etc/gh-runner/resolv.conf:/etc/resolv.conf
+      --resolv-conf=off --bind-ro=/etc/ephemeral-runner/resolv.conf:/etc/resolv.conf
       --timezone=bind --hostname="$UNIT" --chdir=/home/runner
       --bind="$WORK:$WORK:idmap"
       # The shared cache is not bound at start: the job-started hook requests a partition from the
@@ -136,11 +136,14 @@ if [[ "$UNIT" == "$UNIT_PREFIX"-cli-2c-* ]]; then
   # Shared 2-vCPU jobs start dockerd on the first connection to /run/docker.sock.
   ENTRY=("$FAST_ENTRY" "${ENTRY[@]:1}")
   ARGS+=(--setenv=GH_DOCKER_START=socket)
+  if [ "${GH_RUNNER_METRICS:-}" = 1 ] && [ -d /run/gh-runner-metrics ]; then
+    ARGS+=(--bind-ro=/run/gh-runner-metrics)
+  fi
 fi
 while IFS= read -r line; do   # not IFS='=': that drops a trailing '=' of the value
   k="${line%%=*}"
   [[ -z "$k" || "$k" == \#* || "$k" == "$line" ]] || ARGS+=(--setenv="$k=${line#*=}")
-done < /etc/gh-runner/cache.env
+done < /etc/ephemeral-runner/cache.env
 
 if [ -e /dev/kvm ]; then ARGS+=(--bind=/dev/kvm); fi
 if [ -e /dev/net/tun ]; then ARGS+=(--bind=/dev/net/tun); fi

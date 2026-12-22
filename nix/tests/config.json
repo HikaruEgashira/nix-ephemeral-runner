@@ -40,6 +40,7 @@
   "limits": {
     "agentMax": 20,
     "guiMax": 1,
+    "headWaitSec": 60,
     "jitParallelism": 4,
     "repoCpuShare": 0.5,
     "sharedMax": 32
@@ -47,8 +48,15 @@
   "memory": {
     "budgetGiB": 44,
     "floorGiB": 12,
+    "highGiB": 40,
     "sharedWarmupSec": 20,
     "warmupSec": 180
+  },
+  "metrics": {
+    "label": "self-2vcpu-ubuntu-2404",
+    "repos": [
+      "acme/app"
+    ]
   },
   "owners": [
     "acme",

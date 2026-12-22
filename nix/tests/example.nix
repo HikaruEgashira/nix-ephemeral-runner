@@ -17,6 +17,7 @@
     ];
     priorityRepos = [ "prio/*" ];
     repoCpuShare = 0.5;
+    metrics.repos = [ "acme/app" ];
     branchCaps = [
       {
         repos = [ "acme/app" ];

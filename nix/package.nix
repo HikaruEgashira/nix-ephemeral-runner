@@ -17,6 +17,7 @@
   unzip,
   curl,
   wget,
+  gnupg,
   jq,
   util-linux,
   iproute2,
@@ -27,7 +28,7 @@
   debootstrap,
 }:
 let
-  version = "0.1.0";
+  version = "0.2.0";
 
   rust = rustPlatform.buildRustPackage {
     pname = "nix-ephemeral-runner-bin";
@@ -62,6 +63,7 @@ let
       runtimeEnv = {
         GH_RUNNER_JOB_FILES = "${jobFiles}";
         GH_RUNNER_FAST_ENTRY = "${rust}/bin/gh-runner-fast-entry";
+        GH_RUNNER_UBUNTU_KEYRING = "${../runner/ubuntu-archive-keyring.gpg}";
       };
     };
 
@@ -86,10 +88,15 @@ let
     xz
     curl
     wget
+    gnupg
     jq
     debootstrap
     systemd
-    promote
+  ];
+  accept = app "gh-runner-accept" ../runner/accept.sh [
+    coreutils
+    systemd
+    rust
   ];
   buildGui = app "gh-runner-build-base-gui" ../runner/build-base-gui.sh [
     coreutils
@@ -102,6 +109,7 @@ let
     jobnet
     cachePart
     promote
+    accept
     buildCli
     buildGui
     (app "gh-runner-netns-up" ../runner/netns-up.sh [
@@ -125,9 +133,11 @@ let
     (app "gh-runner-build-base" ../runner/build-base.sh [
       coreutils
       gnugrep
+      util-linux
       buildCli
       buildGui
       promote
+      accept
     ])
   ];
 in
