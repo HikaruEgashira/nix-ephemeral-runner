@@ -6,7 +6,7 @@ not the Rust, shell or JavaScript code, and not behaviour under arbitrary load.
 
 | Model | What it covers |
 | --- | --- |
-| `Capacity` | CPU pool, memory budget and floor, warm-up increments, shared and dedicated sizes |
+| `Capacity` | CPU pool, memory budget and floor, warm-up increments, shared and dedicated sizes, a branch group's share while others wait |
 | `Scheduler` | Priority, per-repository CPU share, round-robin of shared jobs, retries |
 | `Adaptive` | Adaptive shared capacity, head-of-line protection, cache credit, concurrent JIT |
 | `MemoryEvents` | Parent and child `memory.events` separation and stop periods |

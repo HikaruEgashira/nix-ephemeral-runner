@@ -8,6 +8,16 @@
       ]
     }
   ],
+  "branchShares": [
+    {
+      "branchPrefix": "renovate/",
+      "cpuShare": 0.5,
+      "repos": [
+        "acme/app",
+        "prio/app"
+      ]
+    }
+  ],
   "broker": {
     "certificate": "/etc/gh-runner/host.crt",
     "privateKey": "/etc/gh-runner/host.tpm.key",

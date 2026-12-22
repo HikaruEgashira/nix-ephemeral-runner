@@ -262,7 +262,8 @@ to see the dispatcher configuration a host renders.
 | `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |
 | `repoCpuShare` | `1.0` | Share of the CPU pool one non-priority repository may hold while others wait. |
 | `priorityRepos` | `[]` | Repository globs scheduled first and exempt from `repoCpuShare`. |
-| `branchCaps` | `[]` | Concurrency caps for branch prefixes in given repositories (for example bot branches). |
+| `branchCaps` | `[]` | Fixed concurrency caps (`repos`, `branchPrefix`, `max`) for branch prefixes in given repositories, also on an idle host. |
+| `branchShares` | `[]` | Branch groups (`repos`, `branchPrefix`, `cpuShare`; for example bot branches) that hold at most that share of `cpus` while a job outside the group waits, and are not limited otherwise. All sizes count with their label's vCPUs, also in `priorityRepos`. A group that holds nothing may start one larger job. |
 | `unitPrefix` | `"gh-job"` | Prefix of unit and runner names. Must match the broker's `unit_prefix`. |
 | `stateDir` | `/var/lib/gh-runner` | Base rootfs, slots, work folders and the cache. |
 | `network.prefix` | `"10.201"` | The /16 for per-job /30 networks; `<prefix>.0.1` is the service address. |
