@@ -111,6 +111,16 @@ pub struct BranchCap {
     pub max: u32,
 }
 
+/// A branch group that keeps to a share of the CPU pool, but only while jobs outside it wait.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchShare {
+    pub repos: Vec<String>,
+    pub branch_prefix: String,
+    /// Fraction of the CPU pool, counted in the vCPUs of the labels (shared and agent sizes too).
+    pub cpu_share: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Broker {
@@ -145,6 +155,7 @@ pub struct Config {
     pub owners: Vec<String>,
     pub priority_repos: Vec<String>,
     pub branch_caps: Vec<BranchCap>,
+    pub branch_shares: Vec<BranchShare>,
     pub metrics: Option<Metrics>,
     pub slice: String,
     pub unit_prefix: String,

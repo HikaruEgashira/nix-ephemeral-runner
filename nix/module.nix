@@ -276,7 +276,41 @@ in
         }
       );
       default = [ ];
-      description = "Caps on concurrent jobs of branches with a prefix in given repositories (for example bot branches).";
+      description = "Caps on concurrent jobs of branches with a prefix in given repositories. They hold even when the host is idle; see `branchShares`.";
+    };
+    branchShares = mkOption {
+      type = types.listOf (
+        types.submodule {
+          options = {
+            repos = mkOption {
+              type = types.listOf types.str;
+              description = "Repositories (`owner/name`) whose branches form the group, priority repositories included.";
+            };
+            branchPrefix = mkOption {
+              type = types.str;
+              description = "Prefix of the group's branches.";
+            };
+            cpuShare = mkOption {
+              type = types.numbers.between 0 1;
+              description = "Share of `cpus` the group may hold while other jobs wait, counted in the vCPUs of the labels.";
+            };
+          };
+        }
+      );
+      default = [ ];
+      example = [
+        {
+          repos = [ "my-org/app" ];
+          branchPrefix = "renovate/";
+          cpuShare = 0.25;
+        }
+      ];
+      description = ''
+        Branch groups (for example bot branches) that keep to a share of the CPU pool while a job outside the
+        group, of any repository or branch, waits for a runner. All sizes count: shared, agent and dedicated.
+        Without such a job there is no limit. Running jobs are not stopped, and a group that holds nothing may
+        start one job larger than its share.
+      '';
     };
 
     jobNixProfile = mkOption {

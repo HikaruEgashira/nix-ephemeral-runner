@@ -3,6 +3,7 @@ EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS CPUs, Budget, Floor, SharedMax, AgentMax, GuiMax, HealMax, Batch,
           SharedWarm, Warm, SharePercent, Legacy
+\* HealMax: vCPUs a branch group (heal) may hold, over all sizes, while a job outside it waits.
 VARIABLES pool, request, expected, live, launched
 vars == <<pool, request, expected, live, launched>>
 
@@ -12,6 +13,9 @@ Shared == Job("shared", 2, FALSE, FALSE)
 Agent == Job("agent", 4, TRUE, FALSE)
 Gui == Job("gui", 4, TRUE, FALSE)
 Heal == Job("shared", 2, TRUE, TRUE)
+HealAgent == Job("agent", 4, TRUE, TRUE)
+HealBuild == Job("cli", 4, FALSE, TRUE)
+HealBig == Job("cli", 16, TRUE, TRUE)
 Build == Job("cli", 4, TRUE, FALSE)
 Big == Job("cli", 16, FALSE, FALSE)
 Exclusive(job) == job.kind \in {"cli", "gui"}
@@ -29,13 +33,13 @@ Admit(state, job) ==
     /\ job.kind = "shared" => state.shared < SharedMax /\ CPUs >= 2
     /\ job.kind = "agent" => state.agent < AgentMax
     /\ job.kind = "gui" => state.gui < GuiMax
-    /\ job.heal => state.heal < HealMax
+    /\ job.heal /\ state.outside /\ state.heal > 0 => state.heal + job.cores <= HealMax
     /\ Exclusive(job) /\ state.other /\ ~job.priority =>
            100 * (state.owned + Cpu(job)) <= CPUs * SharePercent
 
 Empty == [used |-> 0, reserved |-> 0, available |-> 54, measured |-> TRUE,
           warm |-> 0, psi |-> 0, shared |-> 0, agent |-> 0, gui |-> 0, heal |-> 0,
-          batch |-> 0, owned |-> 0, other |-> TRUE, hold |-> 0, guard |-> 0]
+          batch |-> 0, owned |-> 0, other |-> TRUE, outside |-> TRUE, hold |-> 0, guard |-> 0]
 Edge(job, field, value, ok) == <<[Empty EXCEPT ![field] = value], job, ok>>
 Boundaries ==
     {Edge(Shared, "shared", 31, TRUE), Edge(Shared, "shared", 32, FALSE),
@@ -44,7 +48,13 @@ Boundaries ==
      Edge(Shared, "reserved", 43, TRUE), Edge(Shared, "reserved", 44, FALSE),
      Edge(Shared, "measured", FALSE, FALSE), Edge(Shared, "psi", 99, TRUE), Edge(Shared, "psi", 100, FALSE),
      Edge(Agent, "agent", 19, TRUE), Edge(Agent, "agent", 20, FALSE),
-     Edge(Heal, "heal", 1, TRUE), Edge(Heal, "heal", 2, FALSE),
+     Edge(Heal, "heal", HealMax - 2, TRUE), Edge(Heal, "heal", HealMax - 1, FALSE),
+     Edge(HealAgent, "heal", HealMax - 4, TRUE), Edge(HealAgent, "heal", HealMax - 3, FALSE),
+     Edge(HealBuild, "heal", HealMax - 4, TRUE), Edge(HealBuild, "heal", HealMax - 3, FALSE),
+     Edge(HealBig, "heal", 0, TRUE), Edge(HealBig, "heal", 2, FALSE),
+     Edge(Shared, "heal", HealMax, TRUE), Edge(Agent, "heal", HealMax, TRUE),
+     <<[Empty EXCEPT !.heal = HealMax, !.outside = FALSE], Heal, TRUE>>,
+     <<[Empty EXCEPT !.heal = HealMax, !.outside = FALSE], HealAgent, TRUE>>,
      Edge(Gui, "gui", 0, TRUE), Edge(Gui, "gui", 1, FALSE),
      Edge(Big, "owned", 0, TRUE), Edge(Big, "owned", 4, FALSE), Edge(Build, "owned", 16, TRUE),
      <<[Empty EXCEPT !.owned = 4, !.other = FALSE], Big, TRUE>>,
@@ -68,16 +78,17 @@ Used == UNION {live[index].cpus : index \in DOMAIN live}
 State == [Empty EXCEPT !.used = Cardinality(Used), !.reserved = Total(live, "reserve"),
           !.available = 28, !.warm = Total(live, "warm"), !.batch = launched,
           !.agent = Count("agent"), !.gui = Count("gui"), !.shared = Count("shared"),
-          !.heal = Cardinality({index \in DOMAIN live : live[index].job.heal}),
+          !.heal = Total(live, "heal"),
           !.owned = Total(live, "owned")]
 SmallInit == /\ pool = Empty /\ request = Shared /\ expected = TRUE /\ live = <<>> /\ launched = 0
 Grant ==
     /\ Len(live) < 3
-    /\ \E job \in {Shared, Agent, Gui, Heal, Build, Job("cli", 4, FALSE, FALSE)} :
-        /\ Admit(State, job)
+    /\ \E job \in {Shared, Agent, Gui, Heal, HealAgent, Build, Job("cli", 4, FALSE, FALSE)}, outside \in BOOLEAN :
+        /\ Admit([State EXCEPT !.outside = outside], job)
         /\ LET group == IF ~Exclusive(job) THEN {} ELSE IF 1 \in Used THEN 5..8 ELSE 1..4
                entry == [job |-> job, cpus |-> group, reserve |-> Reserve(job), warm |-> Charge(job),
-                         owned |-> IF job.priority THEN 0 ELSE Cpu(job)]
+                         owned |-> IF job.priority THEN 0 ELSE Cpu(job),
+                         heal |-> IF job.heal THEN job.cores ELSE 0, outside |-> outside]
            IN live' = Append(live, entry)
     /\ launched' = launched + 1
 Release ==
@@ -89,7 +100,11 @@ SmallNext == /\ Grant \/ Release \/ Expire \/ (launched' = 0 /\ UNCHANGED live)
              /\ UNCHANGED <<pool, request, expected>>
 WithinLimits ==
     /\ State.used <= CPUs /\ State.reserved <= Budget /\ State.available - State.warm >= Floor
-    /\ State.agent <= AgentMax /\ State.shared <= SharedMax /\ State.gui <= GuiMax /\ State.heal <= HealMax
+    /\ State.agent <= AgentMax /\ State.shared <= SharedMax /\ State.gui <= GuiMax
+    \* A group job granted while others waited found the group (what is left of it) within its share, or empty.
+    /\ \A index \in DOMAIN live : live[index].job.heal /\ live[index].outside =>
+           LET before == Total(SubSeq(live, 1, index - 1), "heal")
+           IN before = 0 \/ before + live[index].heal <= HealMax
     /\ launched <= Batch /\ State.owned <= CPUs \div 2
     /\ \A index \in DOMAIN live : Cardinality(live[index].cpus) = Cpu(live[index].job)
     /\ \A left, right \in DOMAIN live : left # right => live[left].cpus \cap live[right].cpus = {}

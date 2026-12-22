@@ -2,8 +2,8 @@
 //! host measurements (`/proc/meminfo`, PSI). The numbers come from the config
 //! that Nix renders; this module only compares them.
 
-use crate::state::Runner;
-use gh_runner_core::{BranchCap, Config, Kind, Size};
+use crate::state::{Pending, Runner};
+use gh_runner_core::{Config, Kind, Size};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -99,6 +99,8 @@ pub enum Refusal {
     Cpu,
     KindLimit,
     BranchCap,
+    /// The branch group holds its share and jobs outside it wait.
+    BranchShare,
     RepoShare,
 }
 
@@ -219,10 +221,40 @@ fn place(config: &Config, runners: &[&Runner], size: &Size) -> Option<Vec<u32>> 
         .map(<[u32]>::to_vec)
 }
 
-fn capped(cap: &BranchCap, repo: &str, branch: &str) -> bool {
-    cap.repos.iter().any(|r| r == repo)
-        && !cap.branch_prefix.is_empty()
-        && branch.starts_with(&cap.branch_prefix)
+fn in_group(repos: &[String], prefix: &str, repo: &str, branch: &str) -> bool {
+    repos.iter().any(|r| r == repo) && !prefix.is_empty() && branch.starts_with(prefix)
+}
+
+/// Keeps a branch group to its share while a job outside it is in `waiting` (the jobs that need a
+/// runner now). All sizes count with their label's vCPUs, in priority repositories too. A group
+/// that holds nothing may start one job of any size, so a job larger than the share is not starved.
+/// Checked before the room for a job, so a group at its share never keeps room free for itself.
+pub fn branch_share(
+    config: &Config,
+    runners: &[&Runner],
+    size: &Size,
+    repo: &str,
+    branch: &str,
+    waiting: &[Pending],
+) -> Result<(), Refusal> {
+    for group in &config.branch_shares {
+        let member =
+            |repo: &str, branch: &str| in_group(&group.repos, &group.branch_prefix, repo, branch);
+        if !member(repo, branch) || waiting.iter().all(|p| member(&p.repo, &p.branch)) {
+            continue;
+        }
+        let held: u32 = runners
+            .iter()
+            .filter(|r| member(&r.repo, &r.branch))
+            .filter_map(|r| size_of(config, r))
+            .map(|s| s.vcpu)
+            .sum();
+        let share = (config.cpus.len() as f64 * group.cpu_share).floor() as u32;
+        if held > 0 && held + size.vcpu > share {
+            return Err(Refusal::BranchShare);
+        }
+    }
+    Ok(())
 }
 
 /// Decides whether a unit of `size` for `repo`/`branch` may start now, and
@@ -266,10 +298,12 @@ pub fn admit(
         return Err(Refusal::KindLimit);
     }
     for cap in &config.branch_caps {
-        if capped(cap, repo, branch) {
+        let member =
+            |repo: &str, branch: &str| in_group(&cap.repos, &cap.branch_prefix, repo, branch);
+        if member(repo, branch) {
             let running = runners
                 .iter()
-                .filter(|r| capped(cap, &r.repo, &r.branch))
+                .filter(|r| member(&r.repo, &r.branch))
                 .count() as u32;
             if running >= cap.max {
                 return Err(Refusal::BranchCap);

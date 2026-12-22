@@ -142,7 +142,7 @@ rec {
         sharedMax = cfg.shared.max;
         inherit (cfg) jitParallelism repoCpuShare headWaitSec;
       };
-      branchCaps = cfg.branchCaps;
+      inherit (cfg) branchCaps branchShares;
       metrics =
         if cfg.metrics.repos == [ ] then
           null

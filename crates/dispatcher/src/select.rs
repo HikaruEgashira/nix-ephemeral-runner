@@ -1,6 +1,6 @@
 //! One scheduling decision: which queued jobs get a runner now.
 
-use crate::pool::{admit, Hold, Refusal, Sample};
+use crate::pool::{admit, branch_share, Hold, Refusal, Sample};
 use crate::state::{key, Pending, Runner, State};
 use gh_runner_core::{unit_name, Config, Kind};
 use std::collections::BTreeSet;
@@ -47,7 +47,8 @@ pub fn select(
     let mut runners: Vec<Runner> = state.runners.values().cloned().collect();
     let mut hold: Option<Hold> = None;
     let mut front = None;
-    for job in state.candidates(config, now) {
+    let waiting = state.candidates(config, now);
+    for job in waiting.iter().cloned() {
         if out.picks.len() >= limit {
             break;
         }
@@ -63,6 +64,7 @@ pub fn select(
         let refs: Vec<&Runner> = runners.iter().collect();
         let others = state.pending.values().any(|p| p.repo != job.repo);
         let decision = |hold: Hold| {
+            branch_share(config, &refs, size, &job.repo, &job.branch, &waiting)?;
             admit(
                 config,
                 &refs,
@@ -211,6 +213,129 @@ mod tests {
         // With room, the head starts first and is forgotten.
         let out = run(&s, &calm(60.0), &mut head, 500);
         assert_eq!(out.picks[0].job.job_id, 1);
+    }
+
+    /// The group `renovate/` of the example host, whose share is 8 of 16 vCPUs, with memory to spare.
+    fn round(s: &State, c: &Config, budget: f64) -> Selection {
+        let mut c = c.clone();
+        c.memory.budget_gib = budget;
+        let sample = Sample {
+            mem_available_gib: Some(1000.0),
+            ..Sample::default()
+        };
+        let mut n = 0;
+        select(&c, s, &sample, &mut None, &BTreeSet::new(), 64, 200, || {
+            n += 1;
+            n
+        })
+    }
+
+    fn queue_for(s: &mut State, job: u64, repo: &str, branch: &str, label: &str, at: u64) {
+        let mut e = ev(Action::Queued, job, "");
+        e.repo = repo.into();
+        e.branch = branch.into();
+        e.label = label.into();
+        s.apply(&config(), &e, at);
+    }
+
+    fn flood(repo: &str, label: &str) -> State {
+        let mut s = State::default();
+        for job in 1..=40 {
+            queue_for(&mut s, job, repo, "renovate/x", label, 0);
+        }
+        s
+    }
+
+    #[test]
+    fn a_branch_group_without_competition_uses_the_host() {
+        let c = config();
+        // (label, jobs in the share, jobs the host's own limits admit)
+        for (label, share, all, limit) in [
+            ("self-2vcpu-ubuntu-2404", 4, 32, Refusal::KindLimit),
+            ("self-4vcpu-ubuntu-2404-agent", 2, 20, Refusal::KindLimit),
+            ("self-4vcpu-ubuntu-2404", 2, 4, Refusal::Cpu),
+        ] {
+            let mut s = flood("prio/app", label);
+            let out = round(&s, &c, 100.0);
+            assert_eq!(out.picks.len(), all, "{label}");
+            assert_eq!(out.refused[0].1, limit, "{label}");
+            // A job outside the group that is backing off does not leave the host idle.
+            queue_for(&mut s, 99, "acme/other", "main", label, 0);
+            s.pending.get_mut("acme/other#99").unwrap().not_before = 1000;
+            assert_eq!(round(&s, &c, 100.0).picks.len(), all, "{label}");
+            s.pending.get_mut("acme/other#99").unwrap().not_before = 0;
+            let out = round(&s, &c, 100.0);
+            assert_eq!(out.picks.len(), share + 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_job_outside_the_group_starts_once_the_group_is_at_its_share() {
+        let c = config();
+        // Older than head_wait_sec, the group's jobs come first in every case.
+        for repo in ["acme/app", "prio/app"] {
+            for (label, share, budget) in [
+                ("self-2vcpu-ubuntu-2404", 4, 5.0),
+                ("self-2vcpu-ubuntu-2404-agent", 4, 10.0),
+                ("self-4vcpu-ubuntu-2404-agent", 2, 6.0),
+                ("self-4vcpu-ubuntu-2404", 2, 12.0),
+            ] {
+                // Another repository, and another branch of the same one. The budget has room for the
+                // share and one more job.
+                for (other, branch) in [("acme/other", "main"), (repo, "main")] {
+                    let mut s = flood(repo, label);
+                    queue_for(&mut s, 99, other, branch, label, 190);
+                    let out = round(&s, &c, budget);
+                    let started: Vec<u64> = out.picks.iter().map(|p| p.job.job_id).collect();
+                    assert_eq!(started.len(), share + 1, "{repo} {label} {other}");
+                    assert_eq!(started[share], 99, "{repo} {label} {other}");
+                    // Without the group limit, only `repoCpuShare` of a non-priority repository helps, and only
+                    // for dedicated sizes and another repository.
+                    if (repo, label, other) == ("acme/app", "self-4vcpu-ubuntu-2404", "acme/other")
+                    {
+                        continue;
+                    }
+                    let mut free = c.clone();
+                    free.branch_shares.clear();
+                    let out = round(&s, &free, budget);
+                    assert!(out.picks.iter().all(|p| p.job.job_id != 99));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_above_its_share_starts_nothing_and_keeps_no_room() {
+        let c = config();
+        let mut s = State::default();
+        for i in 0..10 {
+            let mut r = crate::state::tests::idle(&format!("gh-job-cli-2c-{i:08x}"), 100 + i);
+            r.branch = "renovate/x".into();
+            r.busy = true;
+            s.runners.insert(r.unit.clone(), r);
+        }
+        let big = "self-16vcpu-ubuntu-2404";
+        queue_for(&mut s, 1, "acme/app", "renovate/x", big, 0);
+        let light = "self-2vcpu-ubuntu-2404";
+        queue_for(&mut s, 2, "acme/other", "main", light, 190);
+        let out = round(&s, &c, 12.0);
+        assert_eq!((out.picks.len(), out.held), (1, 0));
+        assert_eq!(out.picks[0].job.job_id, 2);
+        assert_eq!(out.refused[0].1, Refusal::BranchShare);
+    }
+
+    #[test]
+    fn a_job_larger_than_the_share_starts_when_the_group_holds_nothing() {
+        let c = config();
+        let mut s = State::default();
+        let big = "self-16vcpu-ubuntu-2404";
+        queue_for(&mut s, 1, "prio/app", "renovate/x", big, 0);
+        let light = "self-2vcpu-ubuntu-2404";
+        queue_for(&mut s, 2, "prio/app", "renovate/y", light, 0);
+        queue_for(&mut s, 3, "acme/other", "main", light, 190);
+        let out = round(&s, &c, 44.0);
+        let started: Vec<u64> = out.picks.iter().map(|p| p.job.job_id).collect();
+        assert_eq!(started, vec![1, 3]);
     }
 
     #[test]
