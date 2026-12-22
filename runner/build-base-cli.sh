@@ -10,10 +10,14 @@ export SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1
 NEW="$ROOT/base-cli.$(date +%Y%m%d%H%M%S)"
 trap 'rm -rf "$NEW" "$NEW.inputs"' ERR
 
-# debootstrap cannot pass wget options; short timeouts and retries go through WGETRC.
+# debootstrap cannot pass wget options; short timeouts and retries go through WGETRC. wget tries every
+# address of the archive in turn, so without an IPv6 route its 12 IPv6 addresses cost 3 minutes per package.
 WGETRC="$(mktemp)"; export WGETRC
-printf 'connect_timeout = 15\nread_timeout = 20\ntries = 6\nwaitretry = 2\nretry_connrefused = on\n' > "$WGETRC"
-debootstrap --variant=minbase --components=main,universe \
+printf 'prefer_family = IPv4\nconnect_timeout = 15\nread_timeout = 20\ntries = 6\nwaitretry = 2\nretry_connrefused = on\n' > "$WGETRC"
+# The archive is plain HTTP: refuse it unless the Release file is signed with the Ubuntu archive key
+# (F6EC B376 2474 EDA9 D21B  7022 8719 20D1 991B C93C). apt in the new root checks its own downloads.
+debootstrap --keyring="${GH_RUNNER_UBUNTU_KEYRING:?set by the package}" --force-check-gpg \
+  --variant=minbase --components=main,universe \
   --include=ca-certificates,curl,gnupg,sudo,locales,tzdata \
   noble "$NEW" http://archive.ubuntu.com/ubuntu
 rm -f "$WGETRC"; unset WGETRC

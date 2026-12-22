@@ -6,6 +6,8 @@
 {
   name = "ephemeral-runner-acceptance";
 
+  globalTimeout = 4200;
+
   nodes.host = {
     imports = [
       self.nixosModules.default
@@ -25,6 +27,7 @@
       memory.floorGiB = lib.mkForce 1;
       base.extraSetup = "echo extra > /etc/base-extra-ran";
     };
+    networking.enableIPv6 = false; # QEMU's user network has no IPv6 route to the internet.
     systemd.timers.gh-runner-base.wantedBy = lib.mkForce [ ];
   };
 
@@ -38,6 +41,7 @@
     with subtest("the base is built, accepted and promoted"):
         host.succeed("systemctl start gh-runner-base.service >&2", timeout=3600)
         host.succeed("test -x /var/lib/gh-runner/base-cli/opt/actions-runner/run.sh")
+        host.fail("journalctl -u gh-runner-base --no-pager | grep -i 'cannot check release signature'")
         host.succeed("grep -q extra /var/lib/gh-runner/base-cli/etc/base-extra-ran")
         host.succeed("journalctl -u gh-runner-base --no-pager | tail -80 >&2")
 

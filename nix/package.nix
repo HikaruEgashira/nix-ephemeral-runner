@@ -17,6 +17,7 @@
   unzip,
   curl,
   wget,
+  gnupg,
   jq,
   util-linux,
   iproute2,
@@ -62,6 +63,7 @@ let
       runtimeEnv = {
         GH_RUNNER_JOB_FILES = "${jobFiles}";
         GH_RUNNER_FAST_ENTRY = "${rust}/bin/gh-runner-fast-entry";
+        GH_RUNNER_UBUNTU_KEYRING = "${../runner/ubuntu-archive-keyring.gpg}";
       };
     };
 
@@ -86,6 +88,7 @@ let
     xz
     curl
     wget
+    gnupg
     jq
     debootstrap
     systemd
