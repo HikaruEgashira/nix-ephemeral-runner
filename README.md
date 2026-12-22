@@ -245,19 +245,20 @@ to see the dispatcher configuration a host renders.
 | `sizes` | `[2 4 8 16]` | vCPU counts of CLI labels. |
 | `memPerVcpuGiB` | `2` | `MemoryMax` per vCPU of dedicated sizes. |
 | `reservePerVcpuGiB` | `1` | Budget reserved per vCPU of a dedicated size (typical use, not the limit). |
+| `growthPerVcpuGiB` | `memPerVcpuGiB` | Memory per vCPU a dedicated job is expected to reach while it warms up. |
 | `shared.enable` | `true` | 2-vCPU CLI jobs share CPUs (`CPUQuota=200%`) instead of taking dedicated ones. |
 | `shared.{reserveGiB,max,warmupSec,cpuWeight}` | `1`, `32`, `20`, `50` | Shared 2-vCPU reservation, concurrency, warm-up and weight. |
 | `agent.sizes` | `[]` | `-agent` labels: shared CPU with low weight, for jobs that mostly wait on remote services. |
-| `agent.{memMaxGiB,reserveGiB,max,cpuWeight}` | `6`, `2`, `20`, `20` | Agent limits. |
+| `agent.{memMaxGiB,reserveGiB,growthGiB,max,cpuWeight}` | `6`, `2`, `memMaxGiB`, `20`, `20` | Agent limits. |
 | `gui.{enable,sizes,max}` | `false`, `[4]`, `1` | `-gui` labels with Xvfb, Chrome, Android cmdline-tools and noVNC on host `localhost:6080`. |
 | `cpus` | (required) | CPU numbers runners may use. Dedicated sizes take distinct CPUs. |
 | `memory.budgetGiB` | (required) | Sum of reservations; also the slice's `MemoryMax`. |
 | `memory.floorGiB` | `12` | `MemAvailable` that must remain after starting units' increments and the new one. |
-| `memory.warmupSec` | `180` | Seconds a new dedicated or agent unit counts as its full `MemoryMax`. |
+| `memory.warmupSec` | `180` | Seconds a new dedicated or agent unit counts as its full expected growth. |
 | `memory.highMarginGiB` | `4` | The slice's `MemoryHigh` is the budget minus this. |
 | `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) at or above which no job starts. |
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
-| `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 4 of every 5 minutes). |
+| `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 2 of every 3 minutes). |
 | `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |
 | `repoCpuShare` | `1.0` | Share of the CPU pool one non-priority repository may hold while others wait. |
 | `priorityRepos` | `[]` | Repository globs scheduled first and exempt from `repoCpuShare`. |

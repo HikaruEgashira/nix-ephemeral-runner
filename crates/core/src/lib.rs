@@ -49,6 +49,9 @@ pub struct Size {
     /// What a running unit subtracts from the memory budget.
     #[serde(rename = "reserveGiB")]
     pub reserve_gib: f64,
+    /// What a starting unit is expected to grow to while it warms up.
+    #[serde(rename = "growthGiB")]
+    pub growth_gib: f64,
     /// Shared sizes do not take dedicated CPUs; they are limited by `CPUQuota`.
     pub shared: bool,
     pub cpu_quota_percent: Option<u32>,

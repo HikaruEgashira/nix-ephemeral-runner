@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 /// While the oldest job that lacks room waits, smaller jobs may not eat into what it needs. After
 /// `HOLD` seconds they may for `RELEASE` seconds, so one job that long-running jobs keep out does
 /// not stop the whole host.
-const HOLD: u64 = 240;
+const HOLD: u64 = 120;
 const RELEASE: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,8 +206,8 @@ mod tests {
         assert_eq!((out.picks.len(), out.held), (0, 2));
         assert_eq!(head.as_ref().unwrap().since, 170);
         // Later the others get a turn, then the head is protected again.
-        assert_eq!(run(&s, &sample, &mut head, 170 + 241).picks.len(), 2);
-        assert_eq!(run(&s, &sample, &mut head, 170 + 301).picks.len(), 0);
+        assert_eq!(run(&s, &sample, &mut head, 170 + 121).picks.len(), 2);
+        assert_eq!(run(&s, &sample, &mut head, 170 + 181).picks.len(), 0);
         // With room, the head starts first and is forgotten.
         let out = run(&s, &calm(60.0), &mut head, 500);
         assert_eq!(out.picks[0].job.job_id, 1);

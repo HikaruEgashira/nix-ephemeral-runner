@@ -32,6 +32,7 @@ rec {
           inherit vcpu shared;
           memMaxGiB = vcpu * cfg.memPerVcpuGiB;
           reserveGiB = if shared then cfg.shared.reserveGiB else vcpu * cfg.reservePerVcpuGiB;
+          growthGiB = if shared then cfg.shared.reserveGiB else vcpu * cfg.growthPerVcpuGiB;
           cpuQuotaPercent = if shared then vcpu * 100 else null;
           cpuWeight = if shared then cfg.shared.cpuWeight else null;
         }
@@ -43,6 +44,7 @@ rec {
         shared = false;
         memMaxGiB = vcpu * cfg.memPerVcpuGiB;
         reserveGiB = vcpu * cfg.reservePerVcpuGiB;
+        growthGiB = vcpu * cfg.growthPerVcpuGiB;
         cpuQuotaPercent = null;
         cpuWeight = null;
       }) (lib.optionals cfg.gui.enable cfg.gui.sizes);
@@ -53,6 +55,7 @@ rec {
         shared = true;
         memMaxGiB = cfg.agent.memMaxGiB;
         reserveGiB = cfg.agent.reserveGiB;
+        growthGiB = cfg.agent.growthGiB;
         cpuQuotaPercent = vcpu * 100;
         cpuWeight = cfg.agent.cpuWeight;
       }) cfg.agent.sizes;
