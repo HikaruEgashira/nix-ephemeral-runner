@@ -82,4 +82,5 @@ jobs:
           extra_nix_config: system-features = nixos-test benchmark big-parallel kvm
       - run: |
           driver="$(nix build -L --print-out-paths .#legacyPackages.x86_64-linux.acceptance.driver)"
-          cd "$(mktemp -d)" && "$driver/bin/nixos-test-driver"
+          # The driver keeps the VM disk in XDG_RUNTIME_DIR, by default a small tmpfs.
+          cd "$(mktemp -d)" && XDG_RUNTIME_DIR="$PWD" "$driver/bin/nixos-test-driver"
