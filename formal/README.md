@@ -31,3 +31,5 @@ nix build -L .#formal-check
 
 The models were written against the original dispatcher. The Rust dispatcher implements the subset
 listed in the main README; models of the parts on its Roadmap describe the target behaviour.
+`IoPace` differs from the Rust pacing: the model paces starts only below a hard stop and also while
+pressure is level, the implementation only while pressure falls and without a hard stop.

@@ -234,7 +234,7 @@ in
       ioFullAvg10Max = mkOption {
         type = num;
         default = 5;
-        description = "Host IO PSI `full avg10` (%) at or above which no job starts.";
+        description = "Host IO PSI `full avg10` (%) at or above which no job starts, except one every four seconds while it falls.";
       };
     };
 
