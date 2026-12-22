@@ -120,6 +120,43 @@ mirror, is charged to that service. `io.max` is not used: its limits are per dev
 numbers, and would also slow a job on an idle disk. The PSI check at admission is unchanged, and weights
 do not by themselves lower the host's IO pressure: one job that saturates the disk can still delay new starts.
 
+**Where jobs write.** These are all the places the slot's mounts let a job write to on disk (`runner/slot.sh`):
+
+| Place | On the host | After the job | Can writes be reduced? |
+| --- | --- | --- | --- |
+| Root filesystem (`/home/runner`, `/opt/rustup`, apt packages, ...) | `<stateDir>/slots/<unit>/upper`, overlay on the read-only base | deleted | The base is already shared. Tools that many jobs install can go into it with `base.extraSetup`. `CARGO_HOME` stays per job, because concurrent cleanups would delete each other's sources; its downloads are links into the cache. |
+| Work folder `/w/<id>` | `<stateDir>/work/<id>` | deleted | Checkouts and build output belong to one job. The pnpm store used to be created here again by each job; it is now in the cache partition. |
+| `/tmp` | `<stateDir>/slots/<unit>/tmp` | deleted | No content known to repeat. |
+| `/var/lib/docker` | `<stateDir>/slots/<unit>/docker` | deleted | Jobs that use the same image unpack the same layers. Docker needs its data directory writable and for itself, so sharing it would weaken isolation. The mirror saves the download, not these writes. |
+| Shared caches and `~/.cache` | `<stateDir>/cache/sealed/<owner>/<class>` | kept | Already shared within an owner and class. Sharing further would break the trust classes. |
+| Nix store | `/nix`, written only by nix-daemon | kept | `/nix` is read-only in the job and a store path is written once for all jobs. |
+
+The remaining writable mounts are the cache request folder (a few bytes) and tmpfs, which is memory.
+
+pnpm ignores `PNPM_STORE_DIR`, so `cache.env` also sets the names it reads: `npm_config_store_dir` (up to
+version 10) and `pnpm_config_store_dir` (since 11). `node_modules` is on another mount than the store, so
+pnpm cannot hardlink into it. It clones the files where the filesystem can (Btrfs) and copies them elsewhere;
+then a job still writes `node_modules`, but no longer downloads the packages.
+
+When a job ends, its unit logs one line before the slot is deleted:
+
+```json
+{"event":"slot_usage","unit":"gh-job-cli-4c-0123abcd","used":{"rootfs":1048576,"work":2097152,"tmp":0,"docker":4096},"written":{"259:0":7340032}}
+```
+
+`used` is the allocated bytes left in each deleted place, and `written` the bytes the unit wrote per block
+device (`io.stat`). A value that could not be read within five seconds is `null`. No file names are logged.
+The dispatcher's `started` line has the same `unit` with the repository. To list the records:
+
+```sh
+journalctl -o cat -u 'gh-job-*' | grep '"slot_usage"'
+```
+
+What `written` has beyond the sum of `used` went to the cache partition or to files that were rewritten or
+deleted during the job. It is an estimate: data deleted before it reached the disk is in `used` only, and
+filesystem metadata may be charged elsewhere. The cache is not measured by itself, because it is large and
+other jobs write to it at the same time. Nix builds and downloads are charged to nix-daemon, not to the job.
+
 ## Security model
 
 **Host credential.** The only credential on the host is an ECDSA P-256 key generated inside the TPM

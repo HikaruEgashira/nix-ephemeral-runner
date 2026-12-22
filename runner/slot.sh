@@ -46,6 +46,8 @@ cleanup() {
   if mountpoint -q "$S/root"; then umount -l "$S/root"; fi
   if mountpoint -q "$S/sysfs"; then umount -l "$S/sysfs"; fi
   gh-runner-jobnet down "$ID" || return 1
+  # What the job wrote and where, for the journal. Losing the record must not keep the slot.
+  gh-runner-slot-usage "$UNIT" "$S" "$WORK" || true
   rm -rf -- "$S"
   gh-runner-worktree destroy "$ID" >/dev/null
   rm -f "$CLAIM"
