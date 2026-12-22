@@ -29,6 +29,7 @@
     };
     # Slots need ID-mapped mounts of overlayfs, which the default 6.18 kernel refuses.
     boot.kernelPackages = pkgs.linuxPackages_latest;
+    nix.settings.experimental-features = [ "nix-command" "flakes" ]; # as jobs expect of the host
     networking.enableIPv6 = false; # QEMU's user network has no IPv6 route to the internet.
     systemd.timers.gh-runner-base.wantedBy = lib.mkForce [ ];
   };
