@@ -28,7 +28,7 @@
   debootstrap,
 }:
 let
-  version = "0.2.0";
+  version = "0.2.1";
 
   rust = rustPlatform.buildRustPackage {
     pname = "nix-ephemeral-runner-bin";
@@ -148,7 +148,18 @@ symlinkJoin {
     mkdir -p $out/share/nix-ephemeral-runner
     ln -s ${jobFiles} $out/share/nix-ephemeral-runner/job
   '';
-  passthru = { inherit rust jobFiles; };
+  passthru = {
+    inherit rust jobFiles;
+    # What a base rootfs is made from. Hashes of the sources, so that other changes do not rebuild it.
+    baseSources = map (f: builtins.hashFile "sha256" (../runner + "/${f}")) [
+      "build-base-cli.sh"
+      "build-base-gui.sh"
+      "job-entry.sh"
+      "gui-entry.sh"
+      "cache-select.sh"
+      "ubuntu-archive-keyring.gpg"
+    ];
+  };
   meta = {
     description = "Ephemeral, per-job GitHub Actions runners on NixOS";
     license = lib.licenses.mit;

@@ -79,6 +79,7 @@
     {
       "cpuQuotaPercent": 200,
       "cpuWeight": 50,
+      "growthGiB": 1,
       "kind": "cli",
       "label": "self-2vcpu-ubuntu-2404",
       "memMaxGiB": 4,
@@ -89,6 +90,7 @@
     {
       "cpuQuotaPercent": null,
       "cpuWeight": null,
+      "growthGiB": 8,
       "kind": "cli",
       "label": "self-4vcpu-ubuntu-2404",
       "memMaxGiB": 8,
@@ -99,6 +101,7 @@
     {
       "cpuQuotaPercent": null,
       "cpuWeight": null,
+      "growthGiB": 16,
       "kind": "cli",
       "label": "self-8vcpu-ubuntu-2404",
       "memMaxGiB": 16,
@@ -109,6 +112,7 @@
     {
       "cpuQuotaPercent": null,
       "cpuWeight": null,
+      "growthGiB": 32,
       "kind": "cli",
       "label": "self-16vcpu-ubuntu-2404",
       "memMaxGiB": 32,
@@ -119,6 +123,7 @@
     {
       "cpuQuotaPercent": null,
       "cpuWeight": null,
+      "growthGiB": 8,
       "kind": "gui",
       "label": "self-4vcpu-ubuntu-2404-gui",
       "memMaxGiB": 8,
@@ -129,6 +134,7 @@
     {
       "cpuQuotaPercent": 200,
       "cpuWeight": 20,
+      "growthGiB": 6,
       "kind": "agent",
       "label": "self-2vcpu-ubuntu-2404-agent",
       "memMaxGiB": 6,
@@ -139,6 +145,7 @@
     {
       "cpuQuotaPercent": 400,
       "cpuWeight": 20,
+      "growthGiB": 6,
       "kind": "agent",
       "label": "self-4vcpu-ubuntu-2404-agent",
       "memMaxGiB": 6,

@@ -23,7 +23,7 @@ let
   # scripts, the in-job files, the tool versions). Nix computes the digest.
   baseInputs = builtins.hashString "sha256" (
     builtins.toJSON {
-      scripts = "${pkg}/share/nix-ephemeral-runner";
+      scripts = pkg.baseSources;
       inherit (cfg.base) nodeVersion goVersion extraSetup;
       gui = cfg.gui.enable;
       mirror = "${net.serviceAddress}:${toString cfg.mirror.port}";
@@ -43,6 +43,13 @@ let
     systemd
     pkg
   ];
+  # A base build runs beside jobs and must not slow them down.
+  quiet = {
+    Nice = 15;
+    CPUWeight = 10;
+    IOWeight = 10;
+    IOSchedulingClass = "idle";
+  };
   num = types.either types.int types.float;
   # Jobs put /nix/var/nix/profiles/default/bin first on PATH; install-nix actions then find Nix and skip.
   jobNix = pkgs.buildEnv {
@@ -97,6 +104,13 @@ in
       description = "What a dedicated size subtracts from the memory budget per vCPU (measured use, not the limit).";
     };
 
+    growthPerVcpuGiB = mkOption {
+      type = num;
+      default = cfg.memPerVcpuGiB;
+      defaultText = lib.literalExpression "config.services.ephemeral-runner.memPerVcpuGiB";
+      description = "Memory per vCPU a dedicated job is expected to reach while it warms up. The default, its limit, is safe but keeps other jobs waiting for memory that is rarely used.";
+    };
+
     shared = {
       enable = mkOption {
         type = types.bool;
@@ -141,6 +155,12 @@ in
         type = num;
         default = 2;
         description = "Budget reserved per agent job.";
+      };
+      growthGiB = mkOption {
+        type = num;
+        default = cfg.agent.memMaxGiB;
+        defaultText = lib.literalExpression "config.services.ephemeral-runner.agent.memMaxGiB";
+        description = "Memory an agent job is expected to reach while it warms up.";
       };
       max = mkOption {
         type = types.ints.unsigned;
@@ -191,7 +211,7 @@ in
       warmupSec = mkOption {
         type = types.ints.unsigned;
         default = 180;
-        description = "Seconds a new dedicated or agent unit counts as its full `MemoryMax` against the floor.";
+        description = "Seconds a new dedicated or agent unit counts as its full expected growth.";
       };
       highMarginGiB = mkOption {
         type = num;
@@ -486,7 +506,7 @@ in
           GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
           BASE_INPUTS = baseInputs;
         };
-        serviceConfig = {
+        serviceConfig = quiet // {
           Type = "oneshot";
           ExecStart = "${pkg}/bin/gh-runner-build-base";
           TimeoutStartSec = "2h";
@@ -501,7 +521,7 @@ in
           GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
           BASE_INPUTS = baseInputs;
         };
-        serviceConfig = {
+        serviceConfig = quiet // {
           Type = "oneshot";
           ExecStart = "${pkg}/bin/gh-runner-build-base --force";
           TimeoutStartSec = "2h";

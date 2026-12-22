@@ -8,6 +8,7 @@ let
     sizes = [ 2 4 ];
     memPerVcpuGiB = 2;
     reservePerVcpuGiB = 1;
+    growthPerVcpuGiB = 2;
     shared = {
       enable = true;
       reserveGiB = 1;
@@ -21,6 +22,7 @@ let
       sizes = [ 2 ];
       memMaxGiB = 6;
       reserveGiB = 2;
+      growthGiB = 6;
       cpuWeight = 20;
     };
     memory = {

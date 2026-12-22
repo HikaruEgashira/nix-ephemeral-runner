@@ -123,7 +123,7 @@ impl Hold {
     pub fn of(size: &Size) -> Hold {
         Hold {
             reserve: size.reserve_gib,
-            growth: growth(size),
+            growth: size.growth_gib,
         }
     }
 }
@@ -137,15 +137,6 @@ pub fn size_of<'a>(config: &'a Config, runner: &Runner) -> Option<&'a Size> {
 /// Shared 2-vCPU jobs are light and take CPUs together; agents use the whole pool.
 fn shares_cpus(size: &Size) -> bool {
     size.shared || size.kind == Kind::Agent
-}
-
-/// What a new unit is expected to grow to: its limit, or the reservation for shared CLI jobs.
-fn growth(size: &Size) -> f64 {
-    if size.shared && size.kind == Kind::Cli {
-        size.reserve_gib
-    } else {
-        size.mem_max_gib
-    }
 }
 
 /// What a running unit still adds to memory: the part of its growth it does not use yet while it
@@ -163,7 +154,7 @@ fn warm_increment(config: &Config, runner: &Runner, sample: &Sample, now: u64) -
         return 0.0;
     }
     let used = sample.units_gib.get(&runner.unit).copied().unwrap_or(0.0);
-    (growth(size) - used).max(0.0)
+    (size.growth_gib - used).max(0.0)
 }
 
 pub fn warming_gib(config: &Config, runners: &[&Runner], sample: &Sample, now: u64) -> f64 {
@@ -293,7 +284,7 @@ pub fn admit(
     let Some(available) = sample.mem_available_gib else {
         return Err(Refusal::MemoryUnknown);
     };
-    let expected = warming_gib(config, runners, sample, now) + growth(size) + hold.growth;
+    let expected = warming_gib(config, runners, sample, now) + size.growth_gib + hold.growth;
     if available - expected < config.memory.floor_gib {
         return Err(Refusal::Floor);
     }
@@ -562,6 +553,32 @@ mod tests {
         );
         s.units_gib.insert(r.unit.clone(), 10.0);
         assert!(admit(&c, &[&r], &s, size, "acme/app", "main", false, NONE, 1000).is_ok());
+    }
+
+    #[test]
+    fn starting_agents_do_not_fill_the_host_on_paper() {
+        // Measured on a production host: 13 GiB in use, 32 GiB expected from a few starting agents and
+        // builds, and every other job waiting.
+        let mut c = config();
+        let label = "self-4vcpu-ubuntu-2404-agent";
+        let agents: Vec<Runner> = (0..5)
+            .map(|i| runner(label, Kind::Agent, vec![], 990 + i))
+            .collect();
+        let refs: Vec<&Runner> = agents.iter().collect();
+        let mut s = calm();
+        s.slice_gib = Some(13.0);
+        let ask = |c: &Config| {
+            let size = c.size("self-8vcpu-ubuntu-2404").unwrap();
+            admit(c, &refs, &s, size, "acme/app", "main", false, NONE, 1000)
+        };
+        assert_eq!(ask(&c), Err(Refusal::Floor));
+        for size in &mut c.sizes {
+            size.growth_gib = match size.kind {
+                Kind::Agent => 2.0,
+                _ => size.growth_gib / 2.0,
+            };
+        }
+        assert!(ask(&c).is_ok());
     }
 
     #[test]
