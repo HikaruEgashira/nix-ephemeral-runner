@@ -2,7 +2,7 @@
 # needs the internet, so it is not a flake check: CI builds the driver and runs it outside the sandbox
 #   $(nix build --print-out-paths .#legacyPackages.x86_64-linux.acceptance.driver)/bin/nixos-test-driver
 { self }:
-{ lib, ... }:
+{ lib, pkgs, ... }:
 {
   name = "ephemeral-runner-acceptance";
 
@@ -27,6 +27,8 @@
       memory.floorGiB = lib.mkForce 1;
       base.extraSetup = "echo extra > /etc/base-extra-ran";
     };
+    # Slots need ID-mapped mounts of overlayfs, which the default 6.18 kernel refuses.
+    boot.kernelPackages = pkgs.linuxPackages_latest;
     networking.enableIPv6 = false; # QEMU's user network has no IPv6 route to the internet.
     systemd.timers.gh-runner-base.wantedBy = lib.mkForce [ ];
   };

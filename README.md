@@ -113,7 +113,8 @@ read and delete only runners whose names it issued. A process that gains host ro
 while it runs there, but cannot copy it, and can do no more than register a runner for a job that is
 already queued for a host label.
 
-**Job isolation.** Root inside a job is not host root.
+**Job isolation.** Root inside a job is not host root. This needs a kernel with ID-mapped mounts of
+overlayfs: 7.3 has them, 6.18 does not (`boot.kernelPackages = pkgs.linuxPackages_latest`).
 
 - `--private-users=pick` gives each job its own 65,536-uid range. Capabilities granted with
   `--capability=all` apply only in the job's user namespace, which also owns its network namespace,
