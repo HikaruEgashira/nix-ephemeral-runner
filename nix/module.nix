@@ -24,7 +24,7 @@ let
   baseInputs = builtins.hashString "sha256" (
     builtins.toJSON {
       scripts = "${pkg}/share/nix-ephemeral-runner";
-      inherit (cfg.base) nodeVersion goVersion;
+      inherit (cfg.base) nodeVersion goVersion extraSetup;
       gui = cfg.gui.enable;
       mirror = "${net.serviceAddress}:${toString cfg.mirror.port}";
     }
@@ -234,6 +234,17 @@ in
       example = [ "my-org/*" ];
       description = "Repository globs scheduled first and exempt from `repoCpuShare`.";
     };
+    headWaitSec = mkOption {
+      type = types.ints.unsigned;
+      default = 60;
+      description = "Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it.";
+    };
+    metrics.repos = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "my-org/dashboard" ];
+      description = "Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at /run/gh-runner-metrics/2vcpu.json. Empty: no metrics.";
+    };
     branchCaps = mkOption {
       type = types.listOf (
         types.submodule {
@@ -302,6 +313,12 @@ in
         type = types.str;
         default = "1.25.4";
       };
+      extraSetup = mkOption {
+        type = types.lines;
+        default = "";
+        example = "npm install -g --ignore-scripts some-tool@1.2.3";
+        description = "Shell commands run as root in the new base rootfs. Changing them rebuilds the base.";
+      };
       rebuildCalendar = mkOption {
         type = types.str;
         default = "Sun 04:00";
@@ -362,6 +379,7 @@ in
       "gh-runner/runner.conf".text = erlib.runnerConf cfg;
       "gh-runner/cache.env".text = erlib.toEnvFile (erlib.cacheEnv cfg);
       "gh-runner/config.json".source = configFile;
+      "gh-runner/base-extra.sh".text = cfg.base.extraSetup;
       "gh-runner/resolv.conf".text =
         lib.concatMapStrings (ns: "nameserver ${ns}\n") cfg.network.nameservers + "options edns0 trust-ad\n";
     };
@@ -374,6 +392,7 @@ in
       "d ${cfg.stateDir}/work 0755 root root -"
       "d /w 0755 root root -"
       "d /run/gh-runner 0700 root root -"
+      "d /run/gh-runner-metrics 0755 root root -"
     ]
     ++ lib.optional cfg.jobNixProfile ''L+ /nix/var/nix/profiles/default - - - - ${jobNix}'';
 
@@ -439,6 +458,11 @@ in
         # Work folders live at the short path /w/<id> (Unix sockets are limited to 107 bytes).
         script = ''
           mountpoint -q /w || mount --bind ${cfg.stateDir}/work /w
+          # `container:` jobs mount the runner's externals from the same path on the host.
+          if [ -e ${cfg.stateDir}/base-cli ] && ! mountpoint -q /opt/actions-runner; then
+            mkdir -p /opt/actions-runner
+            mount --bind -o ro "$(readlink -f ${cfg.stateDir}/base-cli)/opt/actions-runner" /opt/actions-runner
+          fi
           systemctl list-units "${cfg.unitPrefix}-*" --no-legend | grep -q . && exit 0
           for d in ${cfg.stateDir}/slots/*; do
             [ -d "$d" ] || continue
@@ -453,8 +477,10 @@ in
         description = "Build the runner base rootfs when its inputs change";
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
-        wantedBy = [ "multi-user.target" ];
-        before = [ "gh-runner-dispatcher.service" ];
+        # Started by its timer: a build takes long, and neither a deployment nor the jobs that can use
+        # the current base wait for it. Stopping it halfway would only waste the work.
+        restartIfChanged = false;
+        stopIfChanged = false;
         path = tools;
         environment = {
           GH_RUNNER_CONF = "/etc/gh-runner/runner.conf";
@@ -462,7 +488,6 @@ in
         };
         serviceConfig = {
           Type = "oneshot";
-          RemainAfterExit = true;
           ExecStart = "${pkg}/bin/gh-runner-build-base";
           TimeoutStartSec = "2h";
         };
@@ -470,6 +495,7 @@ in
 
       gh-runner-base-rebuild = {
         description = "Rebuild the runner base rootfs";
+        restartIfChanged = false;
         path = tools;
         environment = {
           GH_RUNNER_CONF = "/etc/gh-runner/runner.conf";
@@ -488,7 +514,6 @@ in
           "network-online.target"
           "gh-runner-host.service"
           "gh-runner-netns.service"
-          "gh-runner-base.service"
         ];
         wants = [ "network-online.target" ];
         requires = [ "gh-runner-netns.service" ];
@@ -497,13 +522,27 @@ in
         environment.GH_RUNNER_CONF = "/etc/gh-runner/runner.conf";
         unitConfig.ConditionPathExists = cfg.broker.certificate;
         serviceConfig = {
+          ExecStartPre = [
+            "-${pkg}/bin/gh-runner-slot reap"
+            "${pkg}/bin/gh-runner-accept"
+          ];
           ExecStart = "${pkg}/bin/gh-runner-dispatcher run --config ${configFile}";
+          TimeoutStartSec = "15min";
           Restart = "always";
           RestartSec = 5;
         };
       };
     };
 
+    systemd.timers.gh-runner-base = {
+      wantedBy = [ "timers.target" ];
+      # A changed digest restarts the timer, which starts the build.
+      unitConfig.X-BaseInputs = baseInputs;
+      timerConfig = {
+        OnActiveSec = "30s";
+        OnUnitInactiveSec = "1h";
+      };
+    };
     systemd.timers.gh-runner-base-rebuild = {
       wantedBy = [ "timers.target" ];
       timerConfig = {

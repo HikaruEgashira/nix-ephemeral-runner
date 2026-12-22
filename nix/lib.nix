@@ -130,15 +130,29 @@ rec {
       memory = {
         inherit (cfg.memory) budgetGiB floorGiB warmupSec;
         sharedWarmupSec = cfg.shared.warmupSec;
+        highGiB = (slice cfg).memoryHighGiB;
       };
       pressure = cfg.pressure;
       limits = {
         guiMax = cfg.gui.max;
         agentMax = cfg.agent.max;
         sharedMax = cfg.shared.max;
-        inherit (cfg) jitParallelism repoCpuShare;
+        inherit (cfg) jitParallelism repoCpuShare headWaitSec;
       };
       branchCaps = cfg.branchCaps;
+      metrics =
+        if cfg.metrics.repos == [ ] then
+          null
+        else
+          {
+            label = mkLabel {
+              prefix = cfg.labelPrefix;
+              os = cfg.labelOs;
+              vcpu = 2;
+              kind = "cli";
+            };
+            inherit (cfg.metrics) repos;
+          };
       slice = "ghrunner.slice";
       unitPrefix = cfg.unitPrefix;
       broker = {

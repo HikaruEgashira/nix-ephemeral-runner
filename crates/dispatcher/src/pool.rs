@@ -4,7 +4,8 @@
 
 use crate::state::Runner;
 use gh_runner_core::{BranchCap, Config, Kind, Size};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sample {
@@ -13,6 +14,30 @@ pub struct Sample {
     pub cpu_some_avg10: Option<f64>,
     pub memory_full_avg10: Option<f64>,
     pub io_full_avg10: Option<f64>,
+    /// Working set of the runner slice, `None` before its first unit.
+    pub slice_gib: Option<f64>,
+    /// Working set per unit; units that could not be read are absent.
+    pub units_gib: BTreeMap<String, f64>,
+}
+
+/// `memory.current` without clean, inactive page cache. The kernel reclaims that cache before a job
+/// runs short, and most of it is left by jobs that have ended: counted as use, it kept a host with
+/// 48 GiB available from starting anything.
+pub fn working_set_gib(current: &str, stat: &str) -> Option<f64> {
+    let current: f64 = current.trim().parse().ok()?;
+    let field = |name: &str| -> f64 {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0.0)
+    };
+    let clean = (field("inactive_file") - field("file_dirty") - field("file_writeback")).max(0.0);
+    Some((current - clean).max(0.0) / f64::from(1 << 30))
+}
+
+fn read_working_set(cgroup: &Path) -> Option<f64> {
+    let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).ok();
+    working_set_gib(&read("memory.current")?, &read("memory.stat")?)
 }
 
 /// `avg10` of the `some` or `full` line of a PSI file.
@@ -37,7 +62,8 @@ pub fn mem_available_gib(meminfo: &str) -> Option<f64> {
 }
 
 impl Sample {
-    pub fn read() -> Sample {
+    pub fn read(config: &Config, runners: &BTreeMap<String, Runner>) -> Sample {
+        let slice = Path::new("/sys/fs/cgroup").join(&config.slice);
         let read = |path: &str| std::fs::read_to_string(path).ok();
         Sample {
             mem_available_gib: read("/proc/meminfo").as_deref().and_then(mem_available_gib),
@@ -50,6 +76,14 @@ impl Sample {
             io_full_avg10: read("/proc/pressure/io")
                 .as_deref()
                 .and_then(|t| psi_avg10(t, "full")),
+            slice_gib: read_working_set(&slice),
+            units_gib: runners
+                .keys()
+                .filter_map(|unit| {
+                    let used = read_working_set(&slice.join(format!("{unit}.service")))?;
+                    Some((unit.clone(), used))
+                })
+                .collect(),
         }
     }
 }
@@ -60,28 +94,138 @@ pub enum Refusal {
     MemoryUnknown,
     Floor,
     Budget,
+    /// The slice's working set plus the expected growth would pass its `MemoryHigh`.
+    Slice,
     Cpu,
     KindLimit,
     BranchCap,
     RepoShare,
 }
 
-fn size_of<'a>(config: &'a Config, runner: &Runner) -> Option<&'a Size> {
-    config.size(&runner.label)
+impl Refusal {
+    /// The host lacks room that other jobs will give back, so the job keeps its place in front.
+    pub fn waits_for_room(&self) -> bool {
+        matches!(
+            self,
+            Refusal::Floor | Refusal::Budget | Refusal::Slice | Refusal::Cpu
+        )
+    }
 }
 
-/// What a running unit still adds to host memory: its full increment while it warms up, nothing after.
-fn warm_increment(config: &Config, size: &Size, started: u64, now: u64) -> f64 {
-    let (window, amount) = if size.shared {
-        (config.memory.shared_warmup_sec, size.reserve_gib)
-    } else {
-        (config.memory.warmup_sec, size.mem_max_gib)
-    };
-    if now.saturating_sub(started) < window {
-        amount
-    } else {
-        0.0
+/// Room kept free for the oldest job that did not fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hold {
+    pub reserve: f64,
+    pub growth: f64,
+}
+
+impl Hold {
+    pub fn of(size: &Size) -> Hold {
+        Hold {
+            reserve: size.reserve_gib,
+            growth: growth(size),
+        }
     }
+}
+
+pub fn size_of<'a>(config: &'a Config, runner: &Runner) -> Option<&'a Size> {
+    config
+        .size(&runner.label)
+        .or_else(|| config.size_of_unit(&runner.unit))
+}
+
+/// Shared 2-vCPU jobs are light and take CPUs together; agents use the whole pool.
+fn shares_cpus(size: &Size) -> bool {
+    size.shared || size.kind == Kind::Agent
+}
+
+/// What a new unit is expected to grow to: its limit, or the reservation for shared CLI jobs.
+fn growth(size: &Size) -> f64 {
+    if size.shared && size.kind == Kind::Cli {
+        size.reserve_gib
+    } else {
+        size.mem_max_gib
+    }
+}
+
+/// What a running unit still adds to memory: the part of its growth it does not use yet while it
+/// warms up, nothing after.
+fn warm_increment(config: &Config, runner: &Runner, sample: &Sample, now: u64) -> f64 {
+    let Some(size) = size_of(config, runner) else {
+        return 0.0;
+    };
+    let window = if size.shared && size.kind == Kind::Cli {
+        config.memory.shared_warmup_sec
+    } else {
+        config.memory.warmup_sec
+    };
+    if now.saturating_sub(runner.started) >= window {
+        return 0.0;
+    }
+    let used = sample.units_gib.get(&runner.unit).copied().unwrap_or(0.0);
+    (growth(size) - used).max(0.0)
+}
+
+pub fn warming_gib(config: &Config, runners: &[&Runner], sample: &Sample, now: u64) -> f64 {
+    runners
+        .iter()
+        .map(|r| warm_increment(config, r, sample, now))
+        .sum()
+}
+
+pub fn reserved_gib(config: &Config, runners: &[&Runner]) -> f64 {
+    runners
+        .iter()
+        .filter_map(|r| size_of(config, r))
+        .map(|s| s.reserve_gib)
+        .sum()
+}
+
+/// CPUs for a unit. A shared CLI job gets the least loaded aligned group (so `nproc` is its label's
+/// size), an agent the whole pool, and a dedicated size the most compact free group.
+fn place(config: &Config, runners: &[&Runner], size: &Size) -> Option<Vec<u32>> {
+    let n = size.vcpu as usize;
+    if size.kind == Kind::Agent {
+        return Some(config.cpus.clone());
+    }
+    let mut load: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut taken: BTreeSet<u32> = BTreeSet::new();
+    for runner in runners {
+        match size_of(config, runner) {
+            Some(s) if s.kind == Kind::Agent => {}
+            Some(s) if shares_cpus(s) => {
+                for cpu in &runner.cpus {
+                    *load.entry(*cpu).or_default() += 1;
+                }
+            }
+            _ => taken.extend(&runner.cpus),
+        }
+    }
+    let weight = |group: &[u32]| -> u32 {
+        group
+            .iter()
+            .map(|c| load.get(c).copied().unwrap_or(0))
+            .sum()
+    };
+    if size.shared {
+        return config
+            .cpus
+            .chunks_exact(n)
+            .min_by_key(|g| {
+                let dedicated = g.iter().filter(|c| taken.contains(c)).count() as u32;
+                weight(g) + dedicated
+            })
+            .map(<[u32]>::to_vec);
+    }
+    let free: Vec<u32> = config
+        .cpus
+        .iter()
+        .copied()
+        .filter(|c| !taken.contains(c))
+        .collect();
+    free.windows(n)
+        .min_by_key(|g| (g[n - 1] - g[0], weight(g)))
+        .map(<[u32]>::to_vec)
 }
 
 fn capped(cap: &BranchCap, repo: &str, branch: &str) -> bool {
@@ -91,7 +235,7 @@ fn capped(cap: &BranchCap, repo: &str, branch: &str) -> bool {
 }
 
 /// Decides whether a unit of `size` for `repo`/`branch` may start now, and
-/// which dedicated CPUs it gets. `waiting_others` says whether jobs of other
+/// which CPUs it gets. `hold` is room that must stay free after it. `waiting_others` says whether jobs of other
 /// repositories are queued (the per-repository CPU share applies only then).
 #[allow(clippy::too_many_arguments)]
 pub fn admit(
@@ -102,6 +246,7 @@ pub fn admit(
     repo: &str,
     branch: &str,
     waiting_others: bool,
+    hold: Hold,
     now: u64,
 ) -> Result<Vec<u32>, Refusal> {
     let p = &config.pressure;
@@ -140,36 +285,28 @@ pub fn admit(
             }
         }
     }
-    let reserved: f64 = runners
-        .iter()
-        .filter_map(|r| size_of(config, r))
-        .map(|s| s.reserve_gib)
-        .sum();
-    if reserved + size.reserve_gib > config.memory.budget_gib + 1e-9 {
+    if reserved_gib(config, runners) + size.reserve_gib + hold.reserve
+        > config.memory.budget_gib + 1e-9
+    {
         return Err(Refusal::Budget);
     }
     let Some(available) = sample.mem_available_gib else {
         return Err(Refusal::MemoryUnknown);
     };
-    let warming: f64 = runners
-        .iter()
-        .filter_map(|r| size_of(config, r).map(|s| warm_increment(config, s, r.started, now)))
-        .sum();
-    let increment = warm_increment(config, size, now, now);
-    if available - warming - increment < config.memory.floor_gib {
+    let expected = warming_gib(config, runners, sample, now) + growth(size) + hold.growth;
+    if available - expected < config.memory.floor_gib {
         return Err(Refusal::Floor);
     }
-    if size.shared {
-        return Ok(Vec::new());
+    if sample
+        .slice_gib
+        .is_some_and(|used| used + expected > config.memory.high_gib)
+    {
+        return Err(Refusal::Slice);
     }
-    let taken: BTreeSet<u32> = runners
-        .iter()
-        .flat_map(|r| r.cpus.iter().copied())
-        .collect();
-    if waiting_others && config.priority(repo) != 0 {
+    if !shares_cpus(size) && waiting_others && config.priority(repo) != 0 {
         let held: usize = runners
             .iter()
-            .filter(|r| r.repo == repo)
+            .filter(|r| r.repo == repo && size_of(config, r).is_some_and(|s| !shares_cpus(s)))
             .map(|r| r.cpus.len())
             .sum();
         let share = (config.cpus.len() as f64 * config.limits.repo_cpu_share).floor() as usize;
@@ -177,16 +314,7 @@ pub fn admit(
             return Err(Refusal::RepoShare);
         }
     }
-    let free: Vec<u32> = config
-        .cpus
-        .iter()
-        .copied()
-        .filter(|c| !taken.contains(c))
-        .collect();
-    if free.len() < size.vcpu as usize {
-        return Err(Refusal::Cpu);
-    }
-    Ok(free[..size.vcpu as usize].to_vec())
+    place(config, runners, size).ok_or(Refusal::Cpu)
 }
 
 #[cfg(test)]
@@ -205,8 +333,15 @@ mod tests {
             started,
             cpus,
             busy: true,
+            job_id: 0,
+            polled: 0,
         }
     }
+
+    const NONE: Hold = Hold {
+        reserve: 0.0,
+        growth: 0.0,
+    };
 
     fn calm() -> Sample {
         Sample {
@@ -214,6 +349,7 @@ mod tests {
             cpu_some_avg10: Some(0.0),
             memory_full_avg10: Some(0.0),
             io_full_avg10: Some(0.0),
+            ..Sample::default()
         }
     }
 
@@ -232,10 +368,32 @@ mod tests {
     fn dedicated_sizes_take_distinct_cpus() {
         let c = config();
         let size = c.size("self-4vcpu-ubuntu-2404").unwrap();
-        let first = admit(&c, &[], &calm(), size, "acme/app", "main", false, 1000).unwrap();
+        let first = admit(
+            &c,
+            &[],
+            &calm(),
+            size,
+            "acme/app",
+            "main",
+            false,
+            NONE,
+            1000,
+        )
+        .unwrap();
         assert_eq!(first, vec![0, 1, 2, 3]);
         let r = runner("self-4vcpu-ubuntu-2404", Kind::Cli, first, 0);
-        let second = admit(&c, &[&r], &calm(), size, "acme/app", "main", false, 1000).unwrap();
+        let second = admit(
+            &c,
+            &[&r],
+            &calm(),
+            size,
+            "acme/app",
+            "main",
+            false,
+            NONE,
+            1000,
+        )
+        .unwrap();
         assert_eq!(second, vec![4, 5, 6, 7]);
     }
 
@@ -246,19 +404,19 @@ mod tests {
         let mut s = calm();
         s.memory_full_avg10 = Some(5.0);
         assert_eq!(
-            admit(&c, &[], &s, size, "acme/app", "main", false, 0),
+            admit(&c, &[], &s, size, "acme/app", "main", false, NONE, 0),
             Err(Refusal::Pressure("memory"))
         );
         let mut s = calm();
         s.mem_available_gib = None;
         assert_eq!(
-            admit(&c, &[], &s, size, "acme/app", "main", false, 0),
+            admit(&c, &[], &s, size, "acme/app", "main", false, NONE, 0),
             Err(Refusal::MemoryUnknown)
         );
         let mut s = calm();
         s.mem_available_gib = Some(12.5);
         assert_eq!(
-            admit(&c, &[], &s, size, "acme/app", "main", false, 0),
+            admit(&c, &[], &s, size, "acme/app", "main", false, NONE, 0),
             Err(Refusal::Floor)
         );
     }
@@ -271,10 +429,21 @@ mod tests {
         let mut s = calm();
         s.mem_available_gib = Some(12.0 + 8.0 + 8.0 - 0.5);
         assert_eq!(
-            admit(&c, &[&r], &s, size, "acme/app", "main", false, 110),
+            admit(&c, &[&r], &s, size, "acme/app", "main", false, NONE, 110),
             Err(Refusal::Floor)
         );
-        assert!(admit(&c, &[&r], &s, size, "acme/app", "main", false, 100 + 180).is_ok());
+        assert!(admit(
+            &c,
+            &[&r],
+            &s,
+            size,
+            "acme/app",
+            "main",
+            false,
+            NONE,
+            100 + 180
+        )
+        .is_ok());
     }
 
     #[test]
@@ -283,7 +452,17 @@ mod tests {
         let gui = c.size("self-4vcpu-ubuntu-2404-gui").unwrap();
         let g = runner("self-4vcpu-ubuntu-2404-gui", Kind::Gui, vec![0, 1, 2, 3], 0);
         assert_eq!(
-            admit(&c, &[&g], &calm(), gui, "acme/app", "main", false, 1000),
+            admit(
+                &c,
+                &[&g],
+                &calm(),
+                gui,
+                "acme/app",
+                "main",
+                false,
+                NONE,
+                1000
+            ),
             Err(Refusal::KindLimit)
         );
         let big = c.size("self-16vcpu-ubuntu-2404").unwrap();
@@ -292,7 +471,17 @@ mod tests {
             .collect();
         let refs: Vec<&Runner> = held.iter().collect();
         assert_eq!(
-            admit(&c, &refs, &calm(), big, "acme/app", "main", false, 1000),
+            admit(
+                &c,
+                &refs,
+                &calm(),
+                big,
+                "acme/app",
+                "main",
+                false,
+                NONE,
+                1000
+            ),
             Err(Refusal::Budget)
         );
     }
@@ -303,10 +492,159 @@ mod tests {
         let size = c.size("self-8vcpu-ubuntu-2404").unwrap();
         let r = runner("self-8vcpu-ubuntu-2404", Kind::Cli, (0..8).collect(), 0);
         assert_eq!(
-            admit(&c, &[&r], &calm(), size, "acme/app", "main", true, 1000),
+            admit(
+                &c,
+                &[&r],
+                &calm(),
+                size,
+                "acme/app",
+                "main",
+                true,
+                NONE,
+                1000
+            ),
             Err(Refusal::RepoShare)
         );
-        assert!(admit(&c, &[&r], &calm(), size, "acme/app", "main", false, 1000).is_ok());
-        assert!(admit(&c, &[&r], &calm(), size, "prio/app", "main", true, 1000).is_ok());
+        assert!(admit(
+            &c,
+            &[&r],
+            &calm(),
+            size,
+            "acme/app",
+            "main",
+            false,
+            NONE,
+            1000
+        )
+        .is_ok());
+        assert!(admit(
+            &c,
+            &[&r],
+            &calm(),
+            size,
+            "prio/app",
+            "main",
+            true,
+            NONE,
+            1000
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn finished_jobs_cache_is_not_use() {
+        // Measured on a production host: 34 GiB charged to the slice, 25 GiB of it clean cache.
+        let gib = |n: u64| n << 30;
+        let stat = format!("anon {}\ninactive_file {}\nfile_dirty 0\n", gib(6), gib(25));
+        assert_eq!(working_set_gib(&gib(34).to_string(), &stat), Some(9.0));
+        let c = config();
+        let size = c.size("self-8vcpu-ubuntu-2404").unwrap();
+        let mut s = calm();
+        s.slice_gib = Some(9.0);
+        assert!(admit(&c, &[], &s, size, "acme/app", "main", false, NONE, 1000).is_ok());
+        s.slice_gib = Some(34.0);
+        assert_eq!(
+            admit(&c, &[], &s, size, "acme/app", "main", false, NONE, 1000),
+            Err(Refusal::Slice)
+        );
+    }
+
+    #[test]
+    fn a_warming_unit_counts_only_what_it_does_not_use_yet() {
+        let c = config();
+        let size = c.size("self-8vcpu-ubuntu-2404").unwrap();
+        let r = runner("self-8vcpu-ubuntu-2404", Kind::Cli, (0..8).collect(), 990);
+        let mut s = calm();
+        s.slice_gib = Some(12.0);
+        assert_eq!(
+            admit(&c, &[&r], &s, size, "acme/app", "main", false, NONE, 1000),
+            Err(Refusal::Slice)
+        );
+        s.units_gib.insert(r.unit.clone(), 10.0);
+        assert!(admit(&c, &[&r], &s, size, "acme/app", "main", false, NONE, 1000).is_ok());
+    }
+
+    #[test]
+    fn a_shared_job_is_pinned_to_the_least_loaded_pair() {
+        let c = config();
+        let size = c.size("self-2vcpu-ubuntu-2404").unwrap();
+        let big = runner("self-8vcpu-ubuntu-2404", Kind::Cli, (0..8).collect(), 0);
+        let a = admit(
+            &c,
+            &[&big],
+            &calm(),
+            size,
+            "acme/app",
+            "main",
+            false,
+            NONE,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(a, vec![8, 9]);
+        let light = runner("self-2vcpu-ubuntu-2404", Kind::Cli, a, 1);
+        let b = admit(
+            &c,
+            &[&big, &light],
+            &calm(),
+            size,
+            "acme/app",
+            "main",
+            false,
+            NONE,
+            1000,
+        );
+        assert_eq!(b, Ok(vec![10, 11]));
+        // Shared CPUs are not taken from dedicated sizes.
+        let next = c.size("self-8vcpu-ubuntu-2404").unwrap();
+        let d = admit(
+            &c,
+            &[&big, &light],
+            &calm(),
+            next,
+            "acme/app",
+            "main",
+            false,
+            NONE,
+            1000,
+        );
+        assert_eq!(d, Ok((8..16).collect()));
+    }
+
+    #[test]
+    fn held_room_stays_free() {
+        let c = config();
+        let size = c.size("self-2vcpu-ubuntu-2404").unwrap();
+        let hold = Hold::of(c.size("self-16vcpu-ubuntu-2404").unwrap());
+        let mut s = calm();
+        s.slice_gib = Some(8.0);
+        assert_eq!(
+            admit(&c, &[], &s, size, "acme/app", "main", false, hold, 1000),
+            Err(Refusal::Slice)
+        );
+        s.slice_gib = Some(2.0);
+        assert!(admit(&c, &[], &s, size, "acme/app", "main", false, hold, 1000).is_ok());
+    }
+
+    #[test]
+    fn an_adopted_unit_without_a_label_still_counts() {
+        let c = config();
+        let mut r = runner("", Kind::Cli, (0..16).collect(), 0);
+        r.unit = "gh-job-cli-16c-0000abcd".into();
+        let size = c.size("self-4vcpu-ubuntu-2404").unwrap();
+        assert_eq!(
+            admit(
+                &c,
+                &[&r],
+                &calm(),
+                size,
+                "acme/app",
+                "main",
+                false,
+                NONE,
+                1000
+            ),
+            Err(Refusal::Cpu)
+        );
     }
 }

@@ -136,6 +136,9 @@ if [[ "$UNIT" == "$UNIT_PREFIX"-cli-2c-* ]]; then
   # Shared 2-vCPU jobs start dockerd on the first connection to /run/docker.sock.
   ENTRY=("$FAST_ENTRY" "${ENTRY[@]:1}")
   ARGS+=(--setenv=GH_DOCKER_START=socket)
+  if [ "${GH_RUNNER_METRICS:-}" = 1 ] && [ -d /run/gh-runner-metrics ]; then
+    ARGS+=(--bind-ro=/run/gh-runner-metrics)
+  fi
 fi
 while IFS= read -r line; do   # not IFS='=': that drops a trailing '=' of the value
   k="${line%%=*}"

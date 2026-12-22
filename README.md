@@ -88,8 +88,16 @@ shellchecked by the package build. The broker's reference implementation is a No
 Terraform module.
 
 Deployment is `nixos-rebuild switch`: a new flake revision changes the store paths in the units,
-and the dispatcher restarts without stopping running jobs (they are separate units). The base rootfs is
-rebuilt only when its inputs change or on the weekly timer.
+and the dispatcher restarts without stopping running jobs (they are separate units); it reads back its
+queue and adopts those jobs. Before it starts, `gh-runner-accept` runs the acceptance test in a slot
+started like a job, once per version. If that fails, the unit fails, which a deployment can use to
+return to the previous generation. The base rootfs is rebuilt in the background only when its inputs
+change or on the weekly timer, and becomes current only after the same test.
+
+**Memory.** Admission uses the working set of the runner slice (`memory.current` without clean,
+inactive page cache), not `memory.current`: jobs that have ended leave their page cache charged to the
+slice, and counting it as use keeps an idle host from starting jobs. A job starts when the working set,
+the growth still expected from units that are warming up, and its own growth fit below `MemoryHigh`.
 
 ## Security model
 
@@ -248,6 +256,8 @@ to see the dispatcher configuration a host renders.
 | `memory.highMarginGiB` | `4` | The slice's `MemoryHigh` is the budget minus this. |
 | `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) at or above which no job starts. |
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
+| `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 4 of every 5 minutes). |
+| `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |
 | `repoCpuShare` | `1.0` | Share of the CPU pool one non-priority repository may hold while others wait. |
 | `priorityRepos` | `[]` | Repository globs scheduled first and exempt from `repoCpuShare`. |
 | `branchCaps` | `[]` | Concurrency caps for branch prefixes in given repositories (for example bot branches). |
@@ -257,6 +267,7 @@ to see the dispatcher configuration a host renders.
 | `network.nameservers` | `["1.1.1.1" "8.8.8.8"]` | Resolvers inside jobs. |
 | `mirror.{enable,port}` | `true`, `5000` | Docker Hub pull-through cache for the jobs' dockerd. |
 | `base.{nodeVersion,goVersion,rebuildCalendar}` | `"22"`, `"1.25.4"`, `"Sun 04:00"` | Base rootfs tool versions and weekly rebuild. |
+| `base.extraSetup` | `""` | Shell commands run as root in the new base, for tools a host's jobs need. |
 | `broker.*` | | Outputs of the Terraform module, plus the certificate and TPM key paths. |
 | `jobNixProfile` | `true` | Point `/nix/var/nix/profiles/default` at nix and cachix, which jobs find first on `PATH`. |
 
@@ -285,6 +296,7 @@ the work folder at `/w/<id>` (short enough for Unix socket paths).
 nix develop                      # cargo, clippy, rustfmt, shellcheck, node, opentofu
 cargo test --workspace
 node --test broker/aws/lambda/index.spec.mjs
+nix build .#legacyPackages.x86_64-linux.acceptance.driver && ./result/bin/nixos-test-driver  # real base and slot (KVM, internet)
 nix flake check -L               # package (shellcheck), lib checks, fixture, VM test (x86_64-linux, KVM)
 nix build .#formal-check         # TLC on every model configuration
 ```
@@ -304,19 +316,8 @@ The dispatcher started as a Python program; the following parts are not ported t
 yet. Each has an issue in this repository.
 
 - Adaptive shared capacity: raising the shared 2-vCPU limit in steps under low PSI and lowering it under
-  pressure (the reserve per job shrinking with each step).
-- Reclaimable page cache: subtracting `inactive_file` minus dirty, writeback and shmem from the slice's
-  `memory.current` when deciding admission.
-- `memory.events` / `memory.events.local` hierarchy tracking with stop periods after `high`, `max` or
-  `oom` events, and the IO recovery pacing (one reservation per four seconds after a burst).
-- Head-of-line protection: aged jobs that do not fit keep their reservation while only shared 2-vCPU
-  jobs may pass, with a rescue batch after a protection period.
-- Retried JIT accounting: classifying runners that picked up another job, and replacing redundant retries.
-- Runner status polling and stale-job checks through the broker's `runner` and `jobs` operations.
-- 5-minute admission metrics (`2vcpu.json`) and the per-reason block times.
-- Persisting the restore state of all of the above across dispatcher restarts.
-- An in-VM acceptance test that boots a real job (needs a base rootfs built without network access,
-  for example a Nix-built image), replacing the manual `slot-test.sh` run.
+  pressure.
+- IO recovery pacing: one start per four seconds after a burst, instead of none until `avg10` falls.
 - A Nix-built base image instead of `debootstrap` + `apt`.
 - Mapping the TLA+ models to the Rust implementation (they describe the original dispatcher).
 - A probe that `open_by_handle_at` is unusable inside a job (was a Python check in `slot-test.sh`).

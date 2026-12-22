@@ -40,6 +40,7 @@
           cfg = (exampleHost pkgs.stdenv.hostPlatform.system).config.services.ephemeral-runner;
           slot = "gh-runner-slot";
         };
+        acceptance = pkgs.testers.runNixOSTest (import ./nix/tests/acceptance.nix { inherit self; });
       });
 
       packages = forAll (pkgs: {

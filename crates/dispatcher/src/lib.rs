@@ -1,11 +1,12 @@
 //! The dispatcher: SQS → admission → JIT → slot.
 
 pub mod aws;
+pub mod metrics;
 pub mod pool;
+pub mod select;
 pub mod state;
 
 use gh_runner_core::{Config, Size};
-use state::Runner;
 
 /// The `systemd-run` command that starts one slot. Limits come from the size row.
 pub fn unit_command(
@@ -13,12 +14,13 @@ pub fn unit_command(
     size: &Size,
     unit: &str,
     cpus: &[u32],
-    owner: &str,
+    repo: &str,
     path: &str,
 ) -> Vec<String> {
     let all: Vec<String> = config.cpus.iter().map(u32::to_string).collect();
     let mine: Vec<String> = cpus.iter().map(u32::to_string).collect();
-    let allowed = if size.shared || cpus.is_empty() {
+    let owner = repo.split('/').next().unwrap_or_default();
+    let allowed = if cpus.is_empty() {
         all.join(",")
     } else {
         mine.join(",")
@@ -57,6 +59,12 @@ pub fn unit_command(
         format!("--setenv=GH_RUNNER_MEM_GIB={}", size.mem_max_gib),
         // The shared cache is partitioned per owner; a JIT runner only takes jobs of its repository.
         format!("--setenv=GH_JOB_OWNER={owner}"),
+    ]);
+    let shown = config.metrics.as_ref();
+    if shown.is_some_and(|m| m.label == size.label && m.repos.iter().any(|r| r == repo)) {
+        cmd.push("--setenv=GH_RUNNER_METRICS=1".into());
+    }
+    cmd.extend([
         config.paths.slot.clone(),
         size.kind.slot_kind().into(),
         unit.into(),
@@ -82,8 +90,15 @@ pub fn live_units(list: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn runners_of(state: &state::State) -> Vec<&Runner> {
-    state.runners.values().collect()
+/// CPU numbers of systemd's `AllowedCPUs` ("0-3 8" or "0-3,8").
+pub fn parse_cpus(text: &str) -> Vec<u32> {
+    text.split([',', ' '])
+        .filter_map(|part| match part.split_once('-') {
+            Some((a, b)) => Some(a.parse().ok()?..=b.parse().ok()?),
+            None => part.parse().ok().map(|n| n..=n),
+        })
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]
@@ -104,7 +119,7 @@ pub(crate) mod tests {
             size,
             "gh-job-cli-4c-0000abcd",
             &[4, 5, 6, 7],
-            "acme",
+            "acme/app",
             "/bin",
         );
         assert!(cmd.contains(&"--property=AllowedCPUs=4,5,6,7".to_string()));
@@ -115,9 +130,36 @@ pub(crate) mod tests {
             ["cli".to_string(), "gh-job-cli-4c-0000abcd".to_string()]
         );
         let agent = c.size("self-2vcpu-ubuntu-2404-agent").unwrap();
-        let cmd = super::unit_command(&c, agent, "gh-job-agent-2c-0000abcd", &[], "acme", "/bin");
+        let cmd = super::unit_command(
+            &c,
+            agent,
+            "gh-job-agent-2c-0000abcd",
+            &[],
+            "acme/app",
+            "/bin",
+        );
         assert!(cmd.contains(&"--property=CPUQuota=200%".to_string()));
         assert_eq!(cmd[cmd.len() - 2], "cli");
+    }
+
+    #[test]
+    fn metrics_are_shown_to_the_configured_repos_only() {
+        let c = config();
+        let size = c.size("self-2vcpu-ubuntu-2404").unwrap();
+        let shown = |repo| {
+            let cmd =
+                super::unit_command(&c, size, "gh-job-cli-2c-0000abcd", &[0, 1], repo, "/bin");
+            assert!(cmd.contains(&"--property=AllowedCPUs=0,1".to_string()));
+            cmd.contains(&"--setenv=GH_RUNNER_METRICS=1".to_string())
+        };
+        assert!(shown("acme/app"));
+        assert!(!shown("acme/other"));
+    }
+
+    #[test]
+    fn parses_cpu_lists() {
+        assert_eq!(super::parse_cpus("0-2 8,10-11"), vec![0, 1, 2, 8, 10, 11]);
+        assert!(super::parse_cpus("").is_empty());
     }
 
     #[test]

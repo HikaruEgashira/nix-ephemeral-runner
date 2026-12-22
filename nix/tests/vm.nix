@@ -26,7 +26,7 @@
         mirror.enable = false;
       };
       # No network in the VM: do not build the base rootfs.
-      systemd.services.gh-runner-base.wantedBy = lib.mkForce [ ];
+      systemd.timers.gh-runner-base.wantedBy = lib.mkForce [ ];
     };
 
   testScript = ''
@@ -82,7 +82,7 @@
         # 4 CPUs in the pool: the second dedicated 4-vCPU job cannot get CPUs, or the 4 GiB VM's
         # floor refuses it first.
         assert not by_job[3]["start"], plan
-        assert by_job[3]["reason"] in ("Cpu", "Floor"), plan
+        assert by_job[3]["reason"] in ("Cpu", "Floor", "Slice"), plan
 
     with subtest("work folders"):
         host.succeed("mkdir -p /tmp/w")
