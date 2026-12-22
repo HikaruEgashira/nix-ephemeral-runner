@@ -220,6 +220,12 @@ in
       };
     };
 
+    io.weight = mkOption {
+      type = types.ints.between 1 10000;
+      default = 50;
+      description = "`IOWeight` of the slice that holds all jobs, against 100 for the host's other slices. It has an effect only on a disk whose IO scheduler or iocost settings apply weights (see README).";
+    };
+
     pressure = {
       cpuSomeAvg10Max = mkOption {
         type = num;
@@ -276,7 +282,41 @@ in
         }
       );
       default = [ ];
-      description = "Caps on concurrent jobs of branches with a prefix in given repositories (for example bot branches).";
+      description = "Caps on concurrent jobs of branches with a prefix in given repositories. They hold even when the host is idle; see `branchShares`.";
+    };
+    branchShares = mkOption {
+      type = types.listOf (
+        types.submodule {
+          options = {
+            repos = mkOption {
+              type = types.listOf types.str;
+              description = "Repositories (`owner/name`) whose branches form the group, priority repositories included.";
+            };
+            branchPrefix = mkOption {
+              type = types.str;
+              description = "Prefix of the group's branches.";
+            };
+            cpuShare = mkOption {
+              type = types.numbers.between 0 1;
+              description = "Share of `cpus` the group may hold while other jobs wait, counted in the vCPUs of the labels.";
+            };
+          };
+        }
+      );
+      default = [ ];
+      example = [
+        {
+          repos = [ "my-org/app" ];
+          branchPrefix = "renovate/";
+          cpuShare = 0.25;
+        }
+      ];
+      description = ''
+        Branch groups (for example bot branches) that keep to a share of the CPU pool while a job outside the
+        group, of any repository or branch, waits for a runner. All sizes count: shared, agent and dedicated.
+        Without such a job there is no limit. Running jobs are not stopped, and a group that holds nothing may
+        start one job larger than its share.
+      '';
     };
 
     jobNixProfile = mkOption {
@@ -422,6 +462,7 @@ in
         MemoryHigh = "${toString slice.memoryHighGiB}G";
         MemoryMax = "${toString slice.memoryMaxGiB}G";
         MemorySwapMax = 0;
+        IOWeight = cfg.io.weight;
       };
     };
 

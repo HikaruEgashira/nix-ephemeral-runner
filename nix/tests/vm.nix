@@ -51,6 +51,45 @@
         host.succeed("systemctl start ghrunner.slice")
         assert host.succeed("systemctl show ghrunner.slice -p MemoryMax --value").strip() == str(44 * 1024**3)
         assert host.succeed("systemctl show ghrunner.slice -p MemoryHigh --value").strip() == str(40 * 1024**3)
+        assert host.succeed("systemctl show ghrunner.slice -p IOWeight --value").strip() == "50"
+        assert host.succeed("cat /sys/fs/cgroup/ghrunner.slice/io.weight").splitlines()[0] == "default 50"
+
+    with subtest("a job unit gets its IO weight in the slice"):
+        # The dispatcher starts its real unit; a stand-in for the slot, which needs a base, prints the
+        # unit's cgroup and weight.
+        host.succeed(
+            "printf '%s\\n' '#!/bin/sh' '[ \"$1\" = cleanup ] && exit 0' 'c=$(cut -d: -f3 /proc/self/cgroup); echo \"$c\"; cat \"/sys/fs/cgroup$c/io.weight\"' > /tmp/slot",
+            "chmod +x /tmp/slot",
+            "sed 's|\"slot\": *\"[^\"]*\"|\"slot\": \"/tmp/slot\"|' /etc/ephemeral-runner/config.json > /tmp/slot.json",
+        )
+        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot.json --script /dev/null --base /").splitlines()
+        assert out[0].startswith("/ghrunner.slice/gh-job-cli-2c-sync"), out
+        assert out[1] == "default 100", out
+
+    with subtest("a finished job's writes are recorded per place before the slot is deleted"):
+        # The dispatcher's unit with the real cleanup; a stand-in for the job writes known amounts.
+        host.succeed(
+            "cat > /tmp/slot-writes <<'EOF'\n"
+            "#!/bin/sh\n"
+            "if [ \"$1\" = cleanup ]; then exec gh-runner-slot \"$@\"; fi\n"
+            "set -e\n"
+            "id=''${2##*-}; s=/var/lib/gh-runner/slots/$2\n"
+            "mkdir -p $s/upper $s/tmp $s/docker /w/$id\n"
+            "ln -sT $2 /var/lib/gh-runner/slots/.owner-$id\n"
+            "fill() { dd if=/dev/urandom of=$1 bs=1M count=$2 conv=fsync status=none; }\n"
+            "fill $s/upper/secret-name 1; fill /w/$id/secret-name 2; fill $s/tmp/secret-name 3; fill $s/docker/secret-name 4\n"
+            "EOF\n"
+            "chmod +x /tmp/slot-writes",
+            "sed 's|\"slot\": *\"[^\"]*\"|\"slot\": \"/tmp/slot-writes\"|' /etc/ephemeral-runner/config.json > /tmp/slot-writes.json",
+        )
+        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot-writes.json --script /dev/null --base /")
+        assert "secret-name" not in out, out
+        usage = json.loads(next(l for l in out.splitlines() if "slot_usage" in l))
+        assert usage["unit"].startswith("gh-job-cli-2c-sync"), usage
+        for place, mib in {"rootfs": 1, "work": 2, "tmp": 3, "docker": 4}.items():
+            assert mib * 2**20 <= usage["used"][place] < (mib + 1) * 2**20, usage
+        assert max(usage["written"].values()) >= 10 * 2**20, usage
+        host.succeed("test -z \"$(ls -A /var/lib/gh-runner/slots)\" && test -z \"$(ls -A /w)\"")
 
     with subtest("rendered configuration"):
         host.succeed("gh-runner-dispatcher check-config /etc/ephemeral-runner/config.json")
@@ -59,6 +98,7 @@
         assert labels == ["self-2vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404-gui", "self-2vcpu-ubuntu-2404-agent"], labels
         host.succeed("grep -q '^SERVICE_ADDR=10.201.0.1$' /etc/ephemeral-runner/runner.conf")
         host.succeed("grep -q '^npm_config_cache=/var/lib/gh-runner/cache/npm$' /etc/ephemeral-runner/cache.env")
+        host.succeed("grep -q '^npm_config_store_dir=/var/lib/gh-runner/cache/pnpm-store$' /etc/ephemeral-runner/cache.env")
 
     with subtest("admission on a saved queue"):
         def pending(job, label, repo="acme/app"):
@@ -75,6 +115,8 @@
             },
         }
         host.succeed(f"echo '{json.dumps(queue)}' > /tmp/queue.json")
+        # Booting reads a lot; on a slow disk its IO pressure alone would refuse every job.
+        host.wait_until_succeeds("awk '/^full/ { sub(\"avg10=\", \"\", $2); exit !($2 < 1) }' /proc/pressure/io", timeout=120)
         plan = json.loads(host.succeed("gh-runner-dispatcher plan --config /etc/ephemeral-runner/config.json --state /tmp/queue.json"))
         print(plan)
         by_job = {d["job_id"]: d for d in plan["decisions"]}

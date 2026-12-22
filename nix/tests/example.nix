@@ -25,6 +25,16 @@
         max = 2;
       }
     ];
+    branchShares = [
+      {
+        repos = [
+          "acme/app"
+          "prio/app"
+        ];
+        branchPrefix = "renovate/";
+        cpuShare = 0.5;
+      }
+    ];
     broker = {
       region = "us-east-1";
       url = "https://broker.example.invalid/";

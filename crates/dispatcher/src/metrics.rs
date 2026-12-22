@@ -30,9 +30,11 @@ pub fn block(refusal: &Refusal) -> &'static str {
     match refusal {
         Refusal::Floor => "blockFloorMs",
         Refusal::Budget | Refusal::Slice => "blockBudgetMs",
-        Refusal::Cpu | Refusal::KindLimit | Refusal::BranchCap | Refusal::RepoShare => {
-            "blockLimitMs"
-        }
+        Refusal::Cpu
+        | Refusal::KindLimit
+        | Refusal::BranchCap
+        | Refusal::BranchShare
+        | Refusal::RepoShare => "blockLimitMs",
         Refusal::Pressure("cpu") => "blockCpuMs",
         Refusal::Pressure("io") => "blockIoMs",
         Refusal::Pressure(_) => "blockMemoryMs",

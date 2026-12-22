@@ -60,7 +60,7 @@ flowchart LR
 2. `gh-runner-dispatcher` long-polls the queue, saves its state, and only then deletes the messages.
 3. For a queued job it checks the capacity rules (CPU pool, memory budget, live `MemAvailable` and PSI),
    asks the broker for a JIT configuration, writes it to a root-only file, and starts a transient
-   systemd unit with the size's CPU and memory limits.
+   systemd unit with the size's CPU and memory limits and an IO weight.
 4. The unit runs `gh-runner-slot`, which mounts an overlay on the base rootfs, creates the job's veth
    pair, and starts `systemd-nspawn`. Inside, the entry point configures the network, starts dockerd,
    drops to the `runner` user (uid 1001, as on GitHub-hosted runners) and runs the JIT runner.
@@ -103,6 +103,64 @@ the growth still expected from units that are warming up, and its own growth fit
 above `pressure.ioFullAvg10Max` and rises or stays level, no job starts. Once it has been falling for four
 seconds, one job starts every four seconds, until it rises again (nothing starts) or drops below the
 ceiling (no limit). The other capacity rules apply to these jobs too.
+
+**Disk IO.** Weights decide who waits when the disk is busy; they do not cap a job on an idle disk.
+`ghrunner.slice` has `IOWeight=50` (`io.weight`) against 100 for `system.slice` and the other top-level
+slices, so host services go before jobs. Each job unit has `IOWeight=100`, so the jobs share the slice's
+part equally and one job with many writes cannot take all of it.
+
+The weights need all of the following; otherwise they are set but have no effect:
+
+- cgroup v2 with the `io` controller. systemd enables it for the slice and the units.
+- A disk that applies weights: either the `bfq` IO scheduler or iocost (`enable=1` for the device in
+  `/sys/fs/cgroup/io.cost.qos`). `none`, `mq-deadline` and `kyber` ignore weights. NVMe disks usually
+  run `none`. Check with `cat /sys/block/<disk>/queue/scheduler`; NixOS sets it with
+  `hardware.block.scheduler`, for example `{ "nvme[0-9]*" = "bfq"; }`. The module does not change it, because
+  `bfq` costs throughput on fast disks and the choice affects the whole host.
+- A filesystem with cgroup writeback (Btrfs, ext4, XFS) under `<stateDir>`. On others, buffered writes are
+  charged to the root cgroup. Btrfs metadata and journal writes can be charged there too.
+
+Work that a job hands to a host service, such as a build in nix-daemon or a pull through the Docker Hub
+mirror, is charged to that service. `io.max` is not used: its limits are per device and in absolute
+numbers, and would also slow a job on an idle disk. The PSI check at admission still applies, and weights
+do not by themselves lower the host's IO pressure: one job that saturates the disk can still delay new starts.
+
+**Where jobs write.** These are all the places the slot's mounts let a job write to on disk (`runner/slot.sh`):
+
+| Place | On the host | After the job | Can writes be reduced? |
+| --- | --- | --- | --- |
+| Root filesystem (`/home/runner`, `/opt/rustup`, apt packages, ...) | `<stateDir>/slots/<unit>/upper`, overlay on the read-only base | deleted | The base is already shared. Tools that many jobs install can go into it with `base.extraSetup`. `CARGO_HOME` stays per job, because concurrent cleanups would delete each other's sources; its downloads are links into the cache. |
+| Work folder `/w/<id>` | `<stateDir>/work/<id>` | deleted | Checkouts and build output belong to one job. The pnpm store used to be created here again by each job; it is now in the cache partition. |
+| `/tmp` | `<stateDir>/slots/<unit>/tmp` | deleted | No content known to repeat. |
+| `/var/lib/docker` | `<stateDir>/slots/<unit>/docker` | deleted | Jobs that use the same image unpack the same layers. Docker needs its data directory writable and for itself, so sharing it would weaken isolation. The mirror saves the download, not these writes. |
+| Shared caches and `~/.cache` | `<stateDir>/cache/sealed/<owner>/<class>` | kept | Already shared within an owner and class. Sharing further would break the trust classes. |
+| Nix store | `/nix`, written only by nix-daemon | kept | `/nix` is read-only in the job and a store path is written once for all jobs. |
+
+The remaining writable mounts are the cache request folder (a few bytes) and tmpfs, which is memory.
+
+pnpm ignores `PNPM_STORE_DIR`, so `cache.env` also sets the names it reads: `npm_config_store_dir` (up to
+version 10) and `pnpm_config_store_dir` (since 11). `node_modules` is on another mount than the store, so
+pnpm cannot hardlink into it. It clones the files where the filesystem can (Btrfs) and copies them elsewhere;
+then a job still writes `node_modules`, but no longer downloads the packages.
+
+When a job ends, its unit logs one line before the slot is deleted:
+
+```json
+{"event":"slot_usage","unit":"gh-job-cli-4c-0123abcd","used":{"rootfs":1048576,"work":2097152,"tmp":0,"docker":4096},"written":{"259:0":7340032}}
+```
+
+`used` is the allocated bytes left in each deleted place, and `written` the bytes the unit wrote per block
+device (`io.stat`). A value that could not be read within five seconds is `null`. No file names are logged.
+The dispatcher's `started` line has the same `unit` with the repository. To list the records:
+
+```sh
+journalctl -o cat -u 'gh-job-*' | grep '"slot_usage"'
+```
+
+What `written` has beyond the sum of `used` went to the cache partition or to files that were rewritten or
+deleted during the job. It is an estimate: data deleted before it reached the disk is in `used` only, and
+filesystem metadata may be charged elsewhere. The cache is not measured by itself, because it is large and
+other jobs write to it at the same time. Nix builds and downloads are charged to nix-daemon, not to the job.
 
 ## Security model
 
@@ -261,13 +319,15 @@ to see the dispatcher configuration a host renders.
 | `memory.floorGiB` | `12` | `MemAvailable` that must remain after starting units' increments and the new one. |
 | `memory.warmupSec` | `180` | Seconds a new dedicated or agent unit counts as its full expected growth. |
 | `memory.highMarginGiB` | `4` | The slice's `MemoryHigh` is the budget minus this. |
+| `io.weight` | `50` | `IOWeight` of the slice that holds all jobs; other slices have 100. Needs `bfq` or iocost on the disk (see [Design](#design)). |
 | `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) at or above which no job starts. While IO pressure falls, one job per four seconds starts even above its ceiling. |
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
 | `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 2 of every 3 minutes). |
 | `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |
 | `repoCpuShare` | `1.0` | Share of the CPU pool one non-priority repository may hold while others wait. |
 | `priorityRepos` | `[]` | Repository globs scheduled first and exempt from `repoCpuShare`. |
-| `branchCaps` | `[]` | Concurrency caps for branch prefixes in given repositories (for example bot branches). |
+| `branchCaps` | `[]` | Fixed concurrency caps (`repos`, `branchPrefix`, `max`) for branch prefixes in given repositories, also on an idle host. |
+| `branchShares` | `[]` | Branch groups (`repos`, `branchPrefix`, `cpuShare`; for example bot branches) that hold at most that share of `cpus` while a job outside the group waits, and are not limited otherwise. All sizes count with their label's vCPUs, also in `priorityRepos`. A group that holds nothing may start one larger job. |
 | `unitPrefix` | `"gh-job"` | Prefix of unit and runner names. Must match the broker's `unit_prefix`. |
 | `stateDir` | `/var/lib/gh-runner` | Base rootfs, slots, work folders and the cache. |
 | `network.prefix` | `"10.201"` | The /16 for per-job /30 networks; `<prefix>.0.1` is the service address. |
