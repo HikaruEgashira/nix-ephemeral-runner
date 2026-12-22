@@ -32,7 +32,7 @@ flowchart LR
   end
   subgraph AWS
     EB[EventBridge bus] --> Q[SQS queue]
-    SW[sweep, every 3 min] --> Q
+    SW[scheduled sweep] --> Q
     B[broker Lambda<br/>function URL, IAM auth]
     RA[IAM Roles Anywhere]
   end
@@ -235,11 +235,11 @@ it should serve, whose webhook delivers `workflow_job` events to an EventBridge 
    shred -u ca.key
    ```
 
-2. **Deploy the broker** with the Terraform module:
+2. **Deploy the broker** with the Terraform module. Pin `ref` to a [release tag](https://github.com/HikaruEgashira/nix-ephemeral-runner/tags) containing `broker/aws/terraform`.
 
    ```hcl
    module "runners" {
-     source            = "github.com/HikaruEgashira/nix-ephemeral-runner//broker/aws/terraform?ref=v0.1.0"
+     source            = "github.com/HikaruEgashira/nix-ephemeral-runner//broker/aws/terraform?ref=v0.2.1"
      event_bus_name    = "github-webhooks"
      owners            = ["my-org"]
      labels            = ["self-2vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404", "self-8vcpu-ubuntu-2404"]

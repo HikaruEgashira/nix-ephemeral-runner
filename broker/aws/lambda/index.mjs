@@ -231,8 +231,6 @@ async function jobs({ repo, job_ids: jobIds }) {
   return { jobs: out };
 }
 
-// local-runners-publish.yml uploads the zip on every main push. The rev is the sha256 of the
-// bytes served, so it always names what the host receives, whoever wrote the object last.
 export const OPS = { jit, runner: runnerStatus, release, jobs };
 
 // Function URL (AuthType AWS_IAM) already rejects unsigned callers; this also
