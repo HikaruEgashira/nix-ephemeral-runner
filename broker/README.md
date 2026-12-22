@@ -27,8 +27,9 @@ An SQS queue. Each message body is an EventBridge envelope around a GitHub `work
   `owner.login` disagrees with `full_name` are ignored.
 - Delivery is at least once. The dispatcher deduplicates by `(repository, job id)` and deletes messages
   only after saving its state.
-- Lost events must be recovered by re-sending `queued` for jobs still queued after a delay (the reference
-  sweep does this every 3 minutes for jobs older than 2 minutes).
+- Lost events must be recovered by re-sending `queued` for jobs still queued after a delay (jobs older than two minutes in the reference implementation).
+  The App's own repositories are checked on each [scheduled invocation](aws/terraform/main.tf).
+  Lent repositories are checked at the UTC interval defined by [`LENT_SWEEP_HOURS` and `sweepsLent`](aws/lambda/index.mjs).
 
 ## Endpoint
 
