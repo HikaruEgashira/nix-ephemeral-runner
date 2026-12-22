@@ -30,6 +30,7 @@ let
       highMarginGiB = 4;
     };
     network.prefix = "10.201";
+    stateDir = "/state";
   };
   sizes = erlib.sizes cfg;
   byLabel = lib.listToAttrs (map (s: lib.nameValuePair s.label s) sizes);
@@ -52,6 +53,11 @@ let
       memoryHighGiB = 40;
       memoryMaxGiB = 44;
     })
+    # The names pnpm reads (up to 10, since 11): without them each job fills its own store.
+    (expect "pnpm store" (with erlib.cacheEnv cfg; [ npm_config_store_dir pnpm_config_store_dir ]) [
+      "/state/cache/pnpm-store"
+      "/state/cache/pnpm-store"
+    ])
     (expect "service address" (erlib.network cfg).serviceAddress "10.201.0.1")
   ];
   failed = builtins.filter (r: !r.ok) results;

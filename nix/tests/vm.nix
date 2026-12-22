@@ -66,6 +66,31 @@
         assert out[0].startswith("/ghrunner.slice/gh-job-cli-2c-sync"), out
         assert out[1] == "default 100", out
 
+    with subtest("a finished job's writes are recorded per place before the slot is deleted"):
+        # The dispatcher's unit with the real cleanup; a stand-in for the job writes known amounts.
+        host.succeed(
+            "cat > /tmp/slot-writes <<'EOF'\n"
+            "#!/bin/sh\n"
+            "if [ \"$1\" = cleanup ]; then exec gh-runner-slot \"$@\"; fi\n"
+            "set -e\n"
+            "id=''${2##*-}; s=/var/lib/gh-runner/slots/$2\n"
+            "mkdir -p $s/upper $s/tmp $s/docker /w/$id\n"
+            "ln -sT $2 /var/lib/gh-runner/slots/.owner-$id\n"
+            "fill() { dd if=/dev/urandom of=$1 bs=1M count=$2 conv=fsync status=none; }\n"
+            "fill $s/upper/secret-name 1; fill /w/$id/secret-name 2; fill $s/tmp/secret-name 3; fill $s/docker/secret-name 4\n"
+            "EOF\n"
+            "chmod +x /tmp/slot-writes",
+            "sed 's|\"slot\": *\"[^\"]*\"|\"slot\": \"/tmp/slot-writes\"|' /etc/ephemeral-runner/config.json > /tmp/slot-writes.json",
+        )
+        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot-writes.json --script /dev/null --base /")
+        assert "secret-name" not in out, out
+        usage = json.loads(next(l for l in out.splitlines() if "slot_usage" in l))
+        assert usage["unit"].startswith("gh-job-cli-2c-sync"), usage
+        for place, mib in {"rootfs": 1, "work": 2, "tmp": 3, "docker": 4}.items():
+            assert mib * 2**20 <= usage["used"][place] < (mib + 1) * 2**20, usage
+        assert max(usage["written"].values()) >= 10 * 2**20, usage
+        host.succeed("test -z \"$(ls -A /var/lib/gh-runner/slots)\" && test -z \"$(ls -A /w)\"")
+
     with subtest("rendered configuration"):
         host.succeed("gh-runner-dispatcher check-config /etc/ephemeral-runner/config.json")
         conf = json.loads(host.succeed("cat /etc/ephemeral-runner/config.json"))
@@ -73,6 +98,7 @@
         assert labels == ["self-2vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404-gui", "self-2vcpu-ubuntu-2404-agent"], labels
         host.succeed("grep -q '^SERVICE_ADDR=10.201.0.1$' /etc/ephemeral-runner/runner.conf")
         host.succeed("grep -q '^npm_config_cache=/var/lib/gh-runner/cache/npm$' /etc/ephemeral-runner/cache.env")
+        host.succeed("grep -q '^npm_config_store_dir=/var/lib/gh-runner/cache/pnpm-store$' /etc/ephemeral-runner/cache.env")
 
     with subtest("admission on a saved queue"):
         def pending(job, label, repo="acme/app"):

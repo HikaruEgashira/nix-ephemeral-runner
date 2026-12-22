@@ -76,6 +76,7 @@ let
     coreutils
     gnugrep
   ];
+  slotUsage = app "gh-runner-slot-usage" ../runner/slot-usage.sh [ coreutils ];
   promote = app "gh-runner-promote-base" ../runner/promote-base-cli.sh [
     coreutils
     util-linux
@@ -108,6 +109,7 @@ let
   scripts = [
     jobnet
     cachePart
+    slotUsage
     promote
     accept
     buildCli
@@ -128,6 +130,7 @@ let
       socat
       jobnet
       cachePart
+      slotUsage
       rust
     ])
     (app "gh-runner-build-base" ../runner/build-base.sh [

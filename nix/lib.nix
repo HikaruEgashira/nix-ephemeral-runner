@@ -88,6 +88,10 @@ rec {
       npm_config_cache = "${c}/npm";
       YARN_CACHE_FOLDER = "${c}/yarn";
       PNPM_STORE_DIR = "${c}/pnpm-store";
+      # pnpm itself ignores PNPM_STORE_DIR and would fill a new store in each job's work folder. It reads
+      # its settings from npm_config_* up to version 10 and from pnpm_config_* since 11.
+      npm_config_store_dir = "${c}/pnpm-store";
+      pnpm_config_store_dir = "${c}/pnpm-store";
       BUN_INSTALL_CACHE_DIR = "${c}/bun";
       PIP_CACHE_DIR = "${c}/pip";
       UV_CACHE_DIR = "${c}/uv";
