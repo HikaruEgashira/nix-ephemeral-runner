@@ -60,7 +60,7 @@ flowchart LR
 2. `gh-runner-dispatcher` long-polls the queue, saves its state, and only then deletes the messages.
 3. For a queued job it checks the capacity rules (CPU pool, memory budget, live `MemAvailable` and PSI),
    asks the broker for a JIT configuration, writes it to a root-only file, and starts a transient
-   systemd unit with the size's CPU and memory limits.
+   systemd unit with the size's CPU and memory limits and an IO weight.
 4. The unit runs `gh-runner-slot`, which mounts an overlay on the base rootfs, creates the job's veth
    pair, and starts `systemd-nspawn`. Inside, the entry point configures the network, starts dockerd,
    drops to the `runner` user (uid 1001, as on GitHub-hosted runners) and runs the JIT runner.
@@ -98,6 +98,27 @@ change or on the weekly timer, and becomes current only after the same test.
 inactive page cache), not `memory.current`: jobs that have ended leave their page cache charged to the
 slice, and counting it as use keeps an idle host from starting jobs. A job starts when the working set,
 the growth still expected from units that are warming up, and its own growth fit below `MemoryHigh`.
+
+**Disk IO.** Weights decide who waits when the disk is busy; they do not cap a job on an idle disk.
+`ghrunner.slice` has `IOWeight=50` (`io.weight`) against 100 for `system.slice` and the other top-level
+slices, so host services go before jobs. Each job unit has `IOWeight=100`, so the jobs share the slice's
+part equally and one job with many writes cannot take all of it.
+
+The weights need all of the following; otherwise they are set but have no effect:
+
+- cgroup v2 with the `io` controller. systemd enables it for the slice and the units.
+- A disk that applies weights: either the `bfq` IO scheduler or iocost (`enable=1` for the device in
+  `/sys/fs/cgroup/io.cost.qos`). `none`, `mq-deadline` and `kyber` ignore weights. NVMe disks usually
+  run `none`. Check with `cat /sys/block/<disk>/queue/scheduler`; NixOS sets it with
+  `hardware.block.scheduler`, for example `{ "nvme[0-9]*" = "bfq"; }`. The module does not change it, because
+  `bfq` costs throughput on fast disks and the choice affects the whole host.
+- A filesystem with cgroup writeback (Btrfs, ext4, XFS) under `<stateDir>`. On others, buffered writes are
+  charged to the root cgroup. Btrfs metadata and journal writes can be charged there too.
+
+Work that a job hands to a host service, such as a build in nix-daemon or a pull through the Docker Hub
+mirror, is charged to that service. `io.max` is not used: its limits are per device and in absolute
+numbers, and would also slow a job on an idle disk. The PSI check at admission is unchanged, and weights
+do not by themselves lower the host's IO pressure: one job that saturates the disk can still delay new starts.
 
 ## Security model
 
@@ -256,6 +277,7 @@ to see the dispatcher configuration a host renders.
 | `memory.floorGiB` | `12` | `MemAvailable` that must remain after starting units' increments and the new one. |
 | `memory.warmupSec` | `180` | Seconds a new dedicated or agent unit counts as its full expected growth. |
 | `memory.highMarginGiB` | `4` | The slice's `MemoryHigh` is the budget minus this. |
+| `io.weight` | `50` | `IOWeight` of the slice that holds all jobs; other slices have 100. Needs `bfq` or iocost on the disk (see [Design](#design)). |
 | `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) at or above which no job starts. |
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
 | `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 2 of every 3 minutes). |

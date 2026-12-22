@@ -220,6 +220,12 @@ in
       };
     };
 
+    io.weight = mkOption {
+      type = types.ints.between 1 10000;
+      default = 50;
+      description = "`IOWeight` of the slice that holds all jobs, against 100 for the host's other slices. It has an effect only on a disk whose IO scheduler or iocost settings apply weights (see README).";
+    };
+
     pressure = {
       cpuSomeAvg10Max = mkOption {
         type = num;
@@ -456,6 +462,7 @@ in
         MemoryHigh = "${toString slice.memoryHighGiB}G";
         MemoryMax = "${toString slice.memoryMaxGiB}G";
         MemorySwapMax = 0;
+        IOWeight = cfg.io.weight;
       };
     };
 
