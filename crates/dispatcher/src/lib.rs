@@ -45,6 +45,9 @@ pub fn unit_command(
             (size.mem_max_gib * 1024.0).round() as u64
         ),
         "--property=MemorySwapMax=0".into(),
+        // Every job gets the same share of the slice's disk time. 100 is systemd's default; naming it
+        // enables the io controller for the unit without relying on `Delegate`.
+        "--property=IOWeight=100".into(),
     ];
     if let Some(quota) = size.cpu_quota_percent {
         cmd.push(format!("--property=CPUQuota={quota}%"));
@@ -124,6 +127,7 @@ pub(crate) mod tests {
         );
         assert!(cmd.contains(&"--property=AllowedCPUs=4,5,6,7".to_string()));
         assert!(cmd.contains(&"--property=MemoryMax=8192M".to_string()));
+        assert!(cmd.contains(&"--property=IOWeight=100".to_string()));
         assert!(cmd.contains(&"--setenv=GH_JOB_OWNER=acme".to_string()));
         assert_eq!(
             cmd[cmd.len() - 2..],
@@ -139,6 +143,7 @@ pub(crate) mod tests {
             "/bin",
         );
         assert!(cmd.contains(&"--property=CPUQuota=200%".to_string()));
+        assert!(cmd.contains(&"--property=IOWeight=100".to_string()));
         assert_eq!(cmd[cmd.len() - 2], "cli");
     }
 

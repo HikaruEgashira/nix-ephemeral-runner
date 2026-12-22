@@ -51,6 +51,20 @@
         host.succeed("systemctl start ghrunner.slice")
         assert host.succeed("systemctl show ghrunner.slice -p MemoryMax --value").strip() == str(44 * 1024**3)
         assert host.succeed("systemctl show ghrunner.slice -p MemoryHigh --value").strip() == str(40 * 1024**3)
+        assert host.succeed("systemctl show ghrunner.slice -p IOWeight --value").strip() == "50"
+        assert host.succeed("cat /sys/fs/cgroup/ghrunner.slice/io.weight").splitlines()[0] == "default 50"
+
+    with subtest("a job unit gets its IO weight in the slice"):
+        # The dispatcher starts its real unit; a stand-in for the slot, which needs a base, prints the
+        # unit's cgroup and weight.
+        host.succeed(
+            "printf '%s\\n' '#!/bin/sh' '[ \"$1\" = cleanup ] && exit 0' 'c=$(cut -d: -f3 /proc/self/cgroup); echo \"$c\"; cat \"/sys/fs/cgroup$c/io.weight\"' > /tmp/slot",
+            "chmod +x /tmp/slot",
+            "sed 's|\"slot\": *\"[^\"]*\"|\"slot\": \"/tmp/slot\"|' /etc/ephemeral-runner/config.json > /tmp/slot.json",
+        )
+        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot.json --script /dev/null --base /").splitlines()
+        assert out[0].startswith("/ghrunner.slice/gh-job-cli-2c-sync"), out
+        assert out[1] == "default 100", out
 
     with subtest("rendered configuration"):
         host.succeed("gh-runner-dispatcher check-config /etc/ephemeral-runner/config.json")
@@ -75,6 +89,8 @@
             },
         }
         host.succeed(f"echo '{json.dumps(queue)}' > /tmp/queue.json")
+        # Booting reads a lot; on a slow disk its IO pressure alone would refuse every job.
+        host.wait_until_succeeds("awk '/^full/ { sub(\"avg10=\", \"\", $2); exit !($2 < 1) }' /proc/pressure/io", timeout=120)
         plan = json.loads(host.succeed("gh-runner-dispatcher plan --config /etc/ephemeral-runner/config.json --state /tmp/queue.json"))
         print(plan)
         by_job = {d["job_id"]: d for d in plan["decisions"]}
