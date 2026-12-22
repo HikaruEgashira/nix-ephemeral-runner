@@ -22,7 +22,7 @@ if [ ! -e "$part" ] && [ ! -L "$part" ]; then
   trap 'rm -rf "$new"' EXIT
   mkdir "$new/data" "$new/home"
   # shellcheck disable=SC2013  # one path per match, none contains spaces
-  for d in $(grep -o "=$CACHE_DIR/[^ ]*" "${CACHE_ENV:-/etc/gh-runner/cache.env}" | cut -c$(( ${#CACHE_DIR} + 3 ))-); do
+  for d in $(grep -o "=$CACHE_DIR/[^ ]*" "${CACHE_ENV:-/etc/ephemeral-runner/cache.env}" | cut -c$(( ${#CACHE_DIR} + 3 ))-); do
     case "$d" in *..*) continue ;; esac
     mkdir -p "$new/data/$d"
   done

@@ -4,7 +4,7 @@
 # Docker Engine runs per job (job-entry.sh), so every path a job passes to `docker run -v` just works.
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 JOB_FILES="${GH_RUNNER_JOB_FILES:?set by the package}"
 export SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1
 NEW="$ROOT/base-cli.$(date +%Y%m%d%H%M%S)"
@@ -73,7 +73,7 @@ unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/aws
 '
 
 # Host-specific additions (services.ephemeral-runner.base.extraSetup).
-if [ -s /etc/gh-runner/base-extra.sh ]; then in_root "$(cat /etc/gh-runner/base-extra.sh)"; fi
+if [ -s /etc/ephemeral-runner/base-extra.sh ]; then in_root "$(cat /etc/ephemeral-runner/base-extra.sh)"; fi
 
 RV=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/actions/runner/releases/latest | sed 's#.*/tag/v##')
 [[ "$RV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "runner version not found: $RV" >&2; exit 1; }

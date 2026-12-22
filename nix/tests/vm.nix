@@ -53,12 +53,12 @@
         assert host.succeed("systemctl show ghrunner.slice -p MemoryHigh --value").strip() == str(40 * 1024**3)
 
     with subtest("rendered configuration"):
-        host.succeed("gh-runner-dispatcher check-config /etc/gh-runner/config.json")
-        conf = json.loads(host.succeed("cat /etc/gh-runner/config.json"))
+        host.succeed("gh-runner-dispatcher check-config /etc/ephemeral-runner/config.json")
+        conf = json.loads(host.succeed("cat /etc/ephemeral-runner/config.json"))
         labels = [s["label"] for s in conf["sizes"]]
         assert labels == ["self-2vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404", "self-4vcpu-ubuntu-2404-gui", "self-2vcpu-ubuntu-2404-agent"], labels
-        host.succeed("grep -q '^SERVICE_ADDR=10.201.0.1$' /etc/gh-runner/runner.conf")
-        host.succeed("grep -q '^npm_config_cache=/var/lib/gh-runner/cache/npm$' /etc/gh-runner/cache.env")
+        host.succeed("grep -q '^SERVICE_ADDR=10.201.0.1$' /etc/ephemeral-runner/runner.conf")
+        host.succeed("grep -q '^npm_config_cache=/var/lib/gh-runner/cache/npm$' /etc/ephemeral-runner/cache.env")
 
     with subtest("admission on a saved queue"):
         def pending(job, label, repo="acme/app"):
@@ -75,7 +75,7 @@
             },
         }
         host.succeed(f"echo '{json.dumps(queue)}' > /tmp/queue.json")
-        plan = json.loads(host.succeed("gh-runner-dispatcher plan --config /etc/gh-runner/config.json --state /tmp/queue.json"))
+        plan = json.loads(host.succeed("gh-runner-dispatcher plan --config /etc/ephemeral-runner/config.json --state /tmp/queue.json"))
         print(plan)
         by_job = {d["job_id"]: d for d in plan["decisions"]}
         assert by_job[1]["start"], plan

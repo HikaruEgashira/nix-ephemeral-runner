@@ -6,7 +6,7 @@
 # Jobs keep using the current base meanwhile; a new one becomes current only after the acceptance test.
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 exec 9>"$ROOT/base.lock"
 flock -n 9 || { echo "another base build is running"; exit 0; }
 force=0

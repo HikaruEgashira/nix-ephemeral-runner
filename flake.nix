@@ -23,7 +23,7 @@
             }
           ];
         };
-      exampleConfig = system: (exampleHost system).config.environment.etc."gh-runner/config.json".source;
+      exampleConfig = system: (exampleHost system).config.environment.etc."ephemeral-runner/config.json".source;
     in
     {
       lib = import ./nix/lib.nix { inherit lib; };

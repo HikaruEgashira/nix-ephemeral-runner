@@ -7,8 +7,8 @@
 # system generation instead of running jobs in a broken environment.
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
-CONFIG="${GH_RUNNER_CONFIG:-/etc/gh-runner/config.json}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
+CONFIG="${GH_RUNNER_CONFIG:-/etc/ephemeral-runner/config.json}"
 SCRIPT="${GH_RUNNER_JOB_FILES:?set by the package}/slot-test.sh"
 check() { gh-runner-dispatcher slot-test --config "$CONFIG" --script "$SCRIPT" --base "$@"; }
 case "${1:-}" in

@@ -8,7 +8,7 @@
 # gh-runner-slot moves gc<id> into it, and the job's entry point configures the address.
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 CMD="$1"; ID="$2"
 DIR=/run/gh-runner/net; mkdir -p "$DIR"
 

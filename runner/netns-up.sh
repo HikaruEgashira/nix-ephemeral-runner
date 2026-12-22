@@ -5,7 +5,7 @@
 #  - jobs reach nothing on the host or on private networks except that mirror
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 NET="$JOB_NET_PREFIX.0.0/16"
 sysctl -qw net.ipv4.ip_forward=1
 ip link show gh-svc >/dev/null 2>&1 || ip link add gh-svc type dummy

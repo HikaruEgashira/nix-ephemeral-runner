@@ -376,11 +376,11 @@ in
     };
 
     environment.etc = {
-      "gh-runner/runner.conf".text = erlib.runnerConf cfg;
-      "gh-runner/cache.env".text = erlib.toEnvFile (erlib.cacheEnv cfg);
-      "gh-runner/config.json".source = configFile;
-      "gh-runner/base-extra.sh".text = cfg.base.extraSetup;
-      "gh-runner/resolv.conf".text =
+      "ephemeral-runner/runner.conf".text = erlib.runnerConf cfg;
+      "ephemeral-runner/cache.env".text = erlib.toEnvFile (erlib.cacheEnv cfg);
+      "ephemeral-runner/config.json".source = configFile;
+      "ephemeral-runner/base-extra.sh".text = cfg.base.extraSetup;
+      "ephemeral-runner/resolv.conf".text =
         lib.concatMapStrings (ns: "nameserver ${ns}\n") cfg.network.nameservers + "options edns0 trust-ad\n";
     };
 
@@ -437,7 +437,7 @@ in
         wants = [ "network-online.target" ];
         before = [ "gh-runner-dispatcher.service" ];
         wantedBy = [ "multi-user.target" ];
-        environment.GH_RUNNER_CONF = "/etc/gh-runner/runner.conf";
+        environment.GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -483,7 +483,7 @@ in
         stopIfChanged = false;
         path = tools;
         environment = {
-          GH_RUNNER_CONF = "/etc/gh-runner/runner.conf";
+          GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
           BASE_INPUTS = baseInputs;
         };
         serviceConfig = {
@@ -498,7 +498,7 @@ in
         restartIfChanged = false;
         path = tools;
         environment = {
-          GH_RUNNER_CONF = "/etc/gh-runner/runner.conf";
+          GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
           BASE_INPUTS = baseInputs;
         };
         serviceConfig = {
@@ -519,7 +519,7 @@ in
         requires = [ "gh-runner-netns.service" ];
         wantedBy = [ "multi-user.target" ];
         path = tools;
-        environment.GH_RUNNER_CONF = "/etc/gh-runner/runner.conf";
+        environment.GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
         unitConfig.ConditionPathExists = cfg.broker.certificate;
         serviceConfig = {
           ExecStartPre = [

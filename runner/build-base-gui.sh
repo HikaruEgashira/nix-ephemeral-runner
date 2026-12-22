@@ -2,7 +2,7 @@
 # GUI layer: only the difference on top of the current base-cli (an overlay upper directory).
 set -euo pipefail
 # shellcheck source=/dev/null
-source "${GH_RUNNER_CONF:-/etc/gh-runner/runner.conf}"
+source "${GH_RUNNER_CONF:-/etc/ephemeral-runner/runner.conf}"
 JOB_FILES="${GH_RUNNER_JOB_FILES:?set by the package}"
 export SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1
 LAYER="$ROOT/base-gui"; NEW="$ROOT/base-gui.$(date +%Y%m%d%H%M%S)"; WORK="$ROOT/.gui-work"; MNT="$ROOT/.gui-mnt"

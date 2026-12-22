@@ -95,7 +95,7 @@ if sudo test -w /proc/sys/kernel/core_pattern && sudo sh -c ': >> /proc/sys/kern
 else
   pass "/proc/sys/kernel not writable from job root"
 fi
-for p in /etc/gh-runner /run/gh-runner /var/lib/gh-runner/slots /root/.config /opt/gh-runner; do
+for p in /etc/gh-runner /etc/ephemeral-runner /run/gh-runner /var/lib/gh-runner/slots /root/.config /opt/gh-runner; do
   sudo test -e "$p" && fail "host path visible: $p" || pass "host path not visible: $p"
 done
 [ "$(ls /w 2>/dev/null | wc -l)" -le 1 ] && pass "only own work dir under /w" || fail "other jobs' work dirs under /w: $(ls /w | tr '\n' ' ')"
