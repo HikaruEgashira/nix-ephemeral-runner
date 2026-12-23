@@ -235,7 +235,7 @@ in
       memoryFullAvg10Max = mkOption {
         type = num;
         default = 1;
-        description = "Host memory PSI `full avg10` (%) at or above which no job starts.";
+        description = "Host memory PSI `full avg10` (%) that stops starts unless a unit has hit MemoryMax, its `some avg10` reaches this threshold and host and slice have room.";
       };
       ioFullAvg10Max = mkOption {
         type = num;

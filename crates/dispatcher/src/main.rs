@@ -110,6 +110,7 @@ struct Dispatcher {
     sample: Sample,
     checked: u64,
     reported: u64,
+    stalls_reported: u64,
 }
 
 impl Dispatcher {
@@ -168,6 +169,7 @@ impl Dispatcher {
                     cpus: Vec::new(),
                     busy: true,
                     job_id: 0,
+                    assigned_job_id: None,
                     polled: now,
                 });
             runner.cpus = cpus;
@@ -378,6 +380,7 @@ impl Dispatcher {
                 return Ok(false); // The first base is still being built.
             }
             let now = now_secs();
+            self.report_memory_stalls(now);
             let out = select(
                 &self.config,
                 &self.state,
@@ -456,6 +459,28 @@ impl Dispatcher {
             if begin.elapsed() >= ROUND || tried.len() >= 4 * parallelism {
                 return Ok(true);
             }
+        }
+    }
+
+    fn report_memory_stalls(&mut self, now: u64) {
+        if self.sample.memory_stalls.is_empty() || now.saturating_sub(self.stalls_reported) < 30 {
+            return;
+        }
+        self.stalls_reported = now;
+        for (unit, stall) in &self.sample.memory_stalls {
+            let runner = &self.state.runners[unit];
+            log(
+                "memory_stall",
+                serde_json::json!({
+                    "unit": unit, "repo": runner.repo, "job_id": runner.assigned_job_id,
+                    "launch_job_id": runner.job_id,
+                    "limit_bytes": stall.limit_bytes,
+                    "max_events": stall.max_events, "some_avg10": stall.some_avg10,
+                    "stall_total_us": stall.some_total_us,
+                    "available_gib": self.sample.mem_available_gib, "slice_gib": self.sample.slice_gib,
+                    "host_full_avg10": self.sample.memory_full_avg10,
+                }),
+            );
         }
     }
 
@@ -744,6 +769,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 sample: Sample::default(),
                 checked: 0,
                 reported: 0,
+                stalls_reported: 0,
                 config,
             };
             dispatcher.run()
