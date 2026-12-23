@@ -99,6 +99,17 @@ inactive page cache), not `memory.current`: jobs that have ended leave their pag
 slice, and counting it as use keeps an idle host from starting jobs. A job starts when the working set,
 the growth still expected from units that are warming up, and its own growth fit below `MemoryHigh`.
 
+Host memory PSI includes time spent reclaiming memory inside a job at its own limit. When host
+`full avg10` reaches the ceiling, starts stop unless a unit has hit its own limit
+(`memory.events.local` reports a positive `max`) and its current `memory.pressure` `some avg10` also
+reaches the ceiling. In that case the dispatcher requires both host and slice readings and still
+checks the projected `MemAvailable` floor, slice working set and reservation budget for every start.
+
+Even with an empty queue, the dispatcher logs affected units as `memory_stall` at most every 30 seconds.
+Compare `max_events` and `stall_total_us` (cumulative microseconds with at least one task stalled)
+between records to see whether the unit keeps hitting its limit. Each record includes `unit`, `repo`,
+`limit_bytes`, the assigned `job_id` (null until GitHub identifies it) and the original `launch_job_id`.
+
 **IO pressure.** `avg10` stays above its ceiling for a while after a burst has ended. While it is at or
 above `pressure.ioFullAvg10Max` and rises or stays level, no job starts. Once it has been falling for four
 seconds, one job starts every four seconds, until it rises again (nothing starts) or drops below the
@@ -320,7 +331,7 @@ to see the dispatcher configuration a host renders.
 | `memory.warmupSec` | `180` | Seconds a new dedicated or agent unit counts as its full expected growth. |
 | `memory.highMarginGiB` | `4` | The slice's `MemoryHigh` is the budget minus this. |
 | `io.weight` | `50` | `IOWeight` of the slice that holds all jobs; other slices have 100. Needs `bfq` or iocost on the disk (see [Design](#design)). |
-| `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) at or above which no job starts. While IO pressure falls, one job per four seconds starts even above its ceiling. |
+| `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) ceilings. Unit-local memory stalls with room on the host and falling IO pressure have exceptions described in Design. |
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
 | `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 2 of every 3 minutes). |
 | `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |

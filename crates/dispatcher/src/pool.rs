@@ -18,6 +18,52 @@ pub struct Sample {
     pub slice_gib: Option<f64>,
     /// Working set per unit; units that could not be read are absent.
     pub units_gib: BTreeMap<String, f64>,
+    /// Units with current memory stalls and local MemoryMax hits.
+    pub memory_stalls: BTreeMap<String, MemoryStall>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryStall {
+    pub limit_bytes: u64,
+    pub max_events: u64,
+    pub some_avg10: f64,
+    pub some_total_us: u64,
+}
+
+impl MemoryStall {
+    fn parse(events: &str, pressure: &str, limit: &str, threshold: f64) -> Option<Self> {
+        let max_events = events
+            .lines()
+            .find_map(|l| l.strip_prefix("max "))?
+            .parse()
+            .ok()?;
+        let some_avg10 = psi_avg10(pressure, "some")?;
+        if max_events == 0 || !(some_avg10 >= threshold && some_avg10 > 0.0) {
+            return None;
+        }
+        let some_total_us = psi_field(pressure, "some", "total=")?.parse().ok()?;
+        Some(Self {
+            limit_bytes: limit.trim().parse().ok()?,
+            max_events,
+            some_avg10,
+            some_total_us,
+        })
+    }
+
+    fn read(cgroup: &Path, threshold: f64) -> Option<Self> {
+        let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).ok();
+        // A limit inside the delegated container is not the unit's MemoryMax.
+        let events = read("memory.events.local")?;
+        if events.lines().any(|line| line == "max 0") {
+            return None;
+        }
+        Self::parse(
+            &events,
+            &read("memory.pressure")?,
+            &read("memory.max")?,
+            threshold,
+        )
+    }
 }
 
 /// `memory.current` without clean, inactive page cache. The kernel reclaims that cache before a job
@@ -42,12 +88,14 @@ fn read_working_set(cgroup: &Path) -> Option<f64> {
 
 /// `avg10` of the `some` or `full` line of a PSI file.
 pub fn psi_avg10(text: &str, line: &str) -> Option<f64> {
+    psi_field(text, line, "avg10=")?.parse().ok()
+}
+
+fn psi_field<'a>(text: &'a str, line: &str, prefix: &str) -> Option<&'a str> {
     text.lines()
         .find(|l| l.starts_with(line))?
         .split_whitespace()
-        .find_map(|field| field.strip_prefix("avg10="))?
-        .parse()
-        .ok()
+        .find_map(|field| field.strip_prefix(prefix))
 }
 
 pub fn mem_available_gib(meminfo: &str) -> Option<f64> {
@@ -65,7 +113,7 @@ impl Sample {
     pub fn read(config: &Config, runners: &BTreeMap<String, Runner>) -> Sample {
         let slice = Path::new("/sys/fs/cgroup").join(&config.slice);
         let read = |path: &str| std::fs::read_to_string(path).ok();
-        Sample {
+        let mut sample = Sample {
             mem_available_gib: read("/proc/meminfo").as_deref().and_then(mem_available_gib),
             cpu_some_avg10: read("/proc/pressure/cpu")
                 .as_deref()
@@ -77,14 +125,18 @@ impl Sample {
                 .as_deref()
                 .and_then(|t| psi_avg10(t, "full")),
             slice_gib: read_working_set(&slice),
-            units_gib: runners
-                .keys()
-                .filter_map(|unit| {
-                    let used = read_working_set(&slice.join(format!("{unit}.service")))?;
-                    Some((unit.clone(), used))
-                })
-                .collect(),
+            ..Sample::default()
+        };
+        for unit in runners.keys() {
+            let cgroup = slice.join(format!("{unit}.service"));
+            if let Some(used) = read_working_set(&cgroup) {
+                sample.units_gib.insert(unit.clone(), used);
+            }
+            if let Some(stall) = MemoryStall::read(&cgroup, config.pressure.memory_full_avg10_max) {
+                sample.memory_stalls.insert(unit.clone(), stall);
+            }
         }
+        sample
     }
 }
 
@@ -274,7 +326,15 @@ pub fn admit(
 ) -> Result<Vec<u32>, Refusal> {
     let p = &config.pressure;
     let over = |value: Option<f64>, max: f64| value.is_some_and(|v| v >= max);
-    if over(sample.memory_full_avg10, p.memory_full_avg10_max) {
+    // Host PSI includes memcg reclaim. Only defer to the projected floor and slice checks below
+    // when a unit shows local pressure and both host measurements are available.
+    if over(sample.memory_full_avg10, p.memory_full_avg10_max)
+        && (sample.memory_stalls.is_empty()
+            || sample.slice_gib.is_none()
+            || !sample
+                .mem_available_gib
+                .is_some_and(|v| v > config.memory.floor_gib))
+    {
         return Err(Refusal::Pressure("memory"));
     }
     if over(sample.cpu_some_avg10, p.cpu_some_avg10_max) {
@@ -359,6 +419,7 @@ mod tests {
             cpus,
             busy: true,
             job_id: 0,
+            assigned_job_id: None,
             polled: 0,
         }
     }
@@ -387,6 +448,25 @@ mod tests {
             mem_available_gib("MemTotal: 1 kB\nMemAvailable:   2097152 kB\n"),
             Some(2.0)
         );
+    }
+
+    #[test]
+    fn a_limit_hit_and_current_stalls_must_coincide() {
+        let psi = "some avg10=1.00 avg60=0.40 total=1234567\nfull avg10=0.00 total=2\n";
+        let events = "low 0\nhigh 3\nmax 9\noom 1\n";
+        assert_eq!(
+            MemoryStall::parse(events, psi, "6442450944\n", 1.0),
+            Some(MemoryStall {
+                limit_bytes: 6 << 30,
+                max_events: 9,
+                some_avg10: 1.0,
+                some_total_us: 1234567,
+            })
+        );
+        assert_eq!(MemoryStall::parse("max 0\n", psi, "42", 1.0), None);
+        assert_eq!(MemoryStall::parse(events, psi, "42", 2.0), None);
+        assert_eq!(MemoryStall::parse(events, "", "42", 1.0), None);
+        assert_eq!(MemoryStall::parse(events, psi, "max", 1.0), None);
     }
 
     #[test]

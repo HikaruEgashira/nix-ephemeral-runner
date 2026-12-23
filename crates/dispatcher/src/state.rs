@@ -59,6 +59,9 @@ pub struct Runner {
     /// The job this runner was started for.
     #[serde(default)]
     pub job_id: u64,
+    /// The job GitHub actually assigned, once the event arrives.
+    #[serde(default)]
+    pub assigned_job_id: Option<u64>,
     #[serde(default)]
     pub polled: u64,
 }
@@ -139,6 +142,7 @@ fn legacy(value: &Value) -> Option<State> {
                 cpus: Vec::new(),
                 busy: row["busy"].as_bool().unwrap_or(false),
                 job_id: row["job_id"].as_u64().unwrap_or(0),
+                assigned_job_id: None,
                 polled: started,
             },
         );
@@ -198,11 +202,15 @@ impl State {
             Action::InProgress | Action::Completed => {
                 self.pending.remove(&k);
                 self.finished.insert(k.clone(), now);
-                let runner = self
+                let mut runner = self
                     .runners
                     .get_mut(&event.runner_name)
-                    .filter(|r| r.repo == event.repo && r.label == event.label && !r.busy);
-                if let Some(runner) = runner {
+                    .filter(|r| r.repo == event.repo && r.label == event.label);
+                if let Some(runner) = runner.as_deref_mut() {
+                    // The broker can report busy before the event identifies the job.
+                    runner.assigned_job_id = Some(event.job_id);
+                }
+                if let Some(runner) = runner.filter(|r| !r.busy) {
                     runner.busy = true;
                     runner.branch.clone_from(&event.branch);
                     // It took another job than the one it was started for: that start was not wasted.
@@ -308,6 +316,7 @@ pub(crate) mod tests {
             cpus: vec![0, 1],
             busy: false,
             job_id,
+            assigned_job_id: None,
             polled: 10,
         }
     }
@@ -340,9 +349,22 @@ pub(crate) mod tests {
         assert_eq!(c1[0].job_id, 2);
         // The runner picked up job 2 instead of job 1: job 1 still needs one, and is not charged.
         s.apply(&c, &ev(Action::InProgress, 2, unit), 21);
+        assert_eq!(s.runners[unit].assigned_job_id, Some(2));
+        assert_eq!(s.runners[unit].job_id, 1);
         let c2 = s.candidates(&c, 22);
         assert_eq!(c2.iter().map(|p| p.job_id).collect::<Vec<_>>(), vec![1]);
         assert_eq!(c2[0].attempts, 0);
+    }
+
+    #[test]
+    fn a_busy_poll_before_the_event_does_not_hide_the_assigned_job() {
+        let mut s = State::default();
+        let unit = "gh-job-cli-2c-00000001";
+        let mut runner = idle(unit, 1);
+        runner.busy = true;
+        s.runners.insert(unit.into(), runner);
+        s.apply(&config(), &ev(Action::InProgress, 2, unit), 21);
+        assert_eq!(s.runners[unit].assigned_job_id, Some(2));
     }
 
     #[test]

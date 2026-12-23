@@ -182,6 +182,7 @@ pub fn select(
                     cpus,
                     busy: false,
                     job_id: job.job_id,
+                    assigned_job_id: None,
                     polled: now,
                 };
                 runners.push(runner.clone());
@@ -452,6 +453,55 @@ mod tests {
         let out = round(&s, &c, 44.0);
         let started: Vec<u64> = out.picks.iter().map(|p| p.job.job_id).collect();
         assert_eq!(started, vec![1, 3]);
+    }
+
+    #[test]
+    fn a_job_at_its_memory_limit_does_not_block_other_repos_with_room() {
+        let mut s = State::default();
+        let unit = "gh-job-agent-4c-000000aa";
+        let mut agent = crate::state::tests::idle(unit, 99);
+        agent.busy = true;
+        agent.kind = Kind::Agent;
+        agent.label = "self-4vcpu-ubuntu-2404-agent".into();
+        s.runners.insert(unit.into(), agent);
+        for id in 1..=2 {
+            queue_for(
+                &mut s,
+                id,
+                "acme/other",
+                "main",
+                "self-2vcpu-ubuntu-2404",
+                999,
+            );
+        }
+        let mut sample = calm(35.0);
+        sample.slice_gib = Some(22.0);
+        sample.memory_full_avg10 = Some(5.0);
+        let round = |sample: &Sample| run(&s, sample, &mut None, 1000);
+        assert_eq!(round(&sample).refused[0].1, Refusal::Pressure("memory"));
+        sample.memory_stalls.insert(
+            unit.into(),
+            crate::pool::MemoryStall {
+                limit_bytes: 6 << 30,
+                max_events: 42,
+                some_avg10: 80.0,
+                some_total_us: 50000000,
+            },
+        );
+        assert_eq!(round(&sample).picks.len(), 2);
+        sample.mem_available_gib = Some(13.0);
+        assert_eq!(round(&sample).picks.len(), 1);
+        sample.mem_available_gib = Some(12.5);
+        assert_eq!(round(&sample).refused[0].1, Refusal::Floor);
+        sample.mem_available_gib = Some(10.0);
+        assert_eq!(round(&sample).refused[0].1, Refusal::Pressure("memory"));
+        sample.mem_available_gib = None;
+        assert!(round(&sample).picks.is_empty());
+        sample.mem_available_gib = Some(35.0);
+        sample.slice_gib = Some(40.0);
+        assert_eq!(round(&sample).refused[0].1, Refusal::Slice);
+        sample.slice_gib = None;
+        assert!(round(&sample).picks.is_empty());
     }
 
     #[test]
