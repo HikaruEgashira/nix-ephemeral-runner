@@ -1,9 +1,10 @@
 //! One scheduling decision: which queued jobs get a runner now.
 
+use crate::metrics::{block, HEAD};
 use crate::pool::{admit, branch_share, Hold, Refusal, Sample};
 use crate::state::{key, Pending, Runner, State};
 use gh_runner_core::{unit_name, Config, Kind};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// While the oldest job that lacks room waits, smaller jobs may not eat into what it needs. After
 /// `HOLD` seconds they may for `RELEASE` seconds, so one job that long-running jobs keep out does
@@ -110,6 +111,9 @@ pub struct Selection {
     pub refused: Vec<(Pending, Refusal)>,
     /// Jobs kept back only to leave room for the head.
     pub held: usize,
+    /// Why each job waits, by `key`: every refused and held job, and those not looked at because
+    /// the state of the host, which concerns every job, ended the round.
+    pub reasons: BTreeMap<String, &'static str>,
 }
 
 /// Picks at most `limit` jobs. `skip` holds the jobs already tried in this round.
@@ -136,7 +140,7 @@ pub fn select(
         ..sample.clone()
     };
     let waiting = state.candidates(config, now);
-    for job in waiting.iter().cloned() {
+    for (i, job) in waiting.iter().cloned().enumerate() {
         if out.picks.len() >= limit {
             break;
         }
@@ -147,6 +151,7 @@ pub fn select(
         let light = size.shared && size.kind == Kind::Cli;
         if hold.is_some() && !light {
             out.held += 1;
+            out.reasons.insert(k, HEAD);
             continue;
         }
         let sample = match io_starts {
@@ -199,14 +204,23 @@ pub fn select(
                     if now.saturating_sub(since) % (HOLD + RELEASE) < HOLD {
                         hold = Some(Hold::of(size));
                     }
-                    front = Some(Head { key: k, since });
+                    front = Some(Head {
+                        key: k.clone(),
+                        since,
+                    });
                 } else if hold.is_some() && decision(Hold::default()).is_ok() {
                     out.held += 1;
+                    out.reasons.insert(k, HEAD);
                     continue;
                 }
                 let stop = matches!(refusal, Refusal::Pressure(_) | Refusal::MemoryUnknown);
+                let reason = block(&refusal);
+                out.reasons.insert(k, reason);
                 out.refused.push((job, refusal));
                 if stop {
+                    let behind = waiting[i + 1..].iter().map(|p| key(&p.repo, p.job_id));
+                    let behind = behind.filter(|k| !skip.contains(k));
+                    out.reasons.extend(behind.map(|k| (k, reason)));
                     break;
                 }
             }
@@ -313,6 +327,15 @@ mod tests {
         // After head_wait_sec nothing takes what the head needs.
         let out = run(&s, &sample, &mut head, 170);
         assert_eq!((out.picks.len(), out.held), (0, 2));
+        let reasons: Vec<_> = out.reasons.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+        assert_eq!(
+            reasons,
+            [
+                ("acme/app#1", "blockFloorMs"),
+                ("acme/app#2", HEAD),
+                ("acme/app#3", HEAD)
+            ]
+        );
         assert_eq!(head.as_ref().unwrap().since, 170);
         // Later the others get a turn, then the head is protected again.
         assert_eq!(run(&s, &sample, &mut head, 170 + 121).picks.len(), 2);
@@ -519,6 +542,15 @@ mod tests {
         let out = run(&s, &sample, &mut head, 100);
         assert_eq!((out.picks.len(), out.refused.len()), (0, 1));
         assert_eq!(head, before);
+        // The pressure keeps the job behind the refused one waiting too.
+        let reasons: Vec<_> = out.reasons.into_iter().collect();
+        assert_eq!(
+            reasons,
+            [
+                ("acme/app#1".to_string(), "blockIoMs"),
+                ("acme/app#2".to_string(), "blockIoMs")
+            ]
+        );
     }
 
     /// The starts `pace_io` allows for one reading per second, each allowance being used.
