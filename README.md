@@ -58,6 +58,7 @@ flowchart LR
    A rule forwards events whose single label belongs to the host to an SQS queue. A scheduled sweep
    re-enqueues jobs that are still queued after two minutes, which covers lost webhooks and host restarts.
 2. `gh-runner-dispatcher` long-polls the queue, saves its state, and only then deletes the messages.
+   Messages it cannot use are deleted too; it logs only their number (`messages_discarded`).
 3. For a queued job it checks the capacity rules (CPU pool, memory budget, live `MemAvailable` and PSI),
    asks the broker for a JIT configuration, writes it to a root-only file, and starts a transient
    systemd unit with the size's CPU and memory limits and an IO weight.

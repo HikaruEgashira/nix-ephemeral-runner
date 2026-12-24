@@ -156,6 +156,46 @@ pub fn sigv4(
     )
 }
 
+#[derive(Deserialize)]
+struct Message {
+    #[serde(rename = "ReceiptHandle")]
+    receipt_handle: String,
+    #[serde(rename = "Body")]
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    #[serde(rename = "Messages", default)]
+    messages: Vec<Message>,
+}
+
+/// One `ReceiveMessage` reply.
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub events: Vec<JobEvent>,
+    /// `DeleteMessageBatch` entries of every message received, valid or not.
+    pub entries: Vec<Value>,
+    /// Messages `parse_event` rejected. They are deleted with the others.
+    pub discarded: usize,
+}
+
+impl From<Reply> for Batch {
+    fn from(reply: Reply) -> Self {
+        let mut batch = Batch::default();
+        for (index, message) in reply.messages.into_iter().enumerate() {
+            batch
+                .entries
+                .push(json!({"Id": index.to_string(), "ReceiptHandle": message.receipt_handle}));
+            match parse_event(&message.body) {
+                Some(event) => batch.events.push(event),
+                None => batch.discarded += 1,
+            }
+        }
+        batch
+    }
+}
+
 pub struct Aws {
     broker: Broker,
     agent: ureq::Agent,
@@ -291,32 +331,13 @@ impl Aws {
         )
     }
 
-    /// Valid events and the receipt handles of every message received.
     /// Messages are deleted only after the dispatcher saved its state.
-    pub fn receive(&self, wait: u32) -> Result<(Vec<JobEvent>, Vec<Value>)> {
-        #[derive(Deserialize)]
-        struct Message {
-            #[serde(rename = "ReceiptHandle")]
-            receipt_handle: String,
-            #[serde(rename = "Body")]
-            body: String,
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            #[serde(rename = "Messages", default)]
-            messages: Vec<Message>,
-        }
+    pub fn receive(&self, wait: u32) -> Result<Batch> {
         let reply: Reply = self.sqs(
             "ReceiveMessage",
             json!({"MaxNumberOfMessages": 10, "WaitTimeSeconds": wait}),
         )?;
-        let mut events = Vec::new();
-        let mut entries = Vec::new();
-        for (index, message) in reply.messages.into_iter().enumerate() {
-            entries.push(json!({"Id": index.to_string(), "ReceiptHandle": message.receipt_handle}));
-            events.extend(parse_event(&message.body));
-        }
-        Ok((events, entries))
+        Ok(reply.into())
     }
 
     /// Entries that could not be deleted come back after the visibility timeout.
@@ -356,6 +377,49 @@ mod tests {
             parse_rfc3339("2026-12-13T00:00:00Z")
         );
         assert_eq!(parse_rfc3339("garbage"), None);
+    }
+
+    #[test]
+    fn malformed_messages_do_not_affect_the_rest_of_the_batch() {
+        let body = |id: u64| {
+            json!({"detail": {
+                "action": "queued",
+                "workflow_job": {"id": id, "labels": ["self-2vcpu-ubuntu-2404"]},
+                "repository": {"full_name": "acme/app"},
+            }})
+        };
+        let mut no_id = body(2);
+        no_id["detail"]["workflow_job"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        let reply: Reply = serde_json::from_value(json!({"Messages": [
+            {"ReceiptHandle": "r0", "Body": "not json"},
+            {"ReceiptHandle": "r1", "Body": body(1).to_string()},
+            {"ReceiptHandle": "r2", "Body": no_id.to_string()},
+            {"ReceiptHandle": "r3", "Body": body(3).to_string()},
+        ]}))
+        .unwrap();
+        let batch = Batch::from(reply);
+        let ids: Vec<u64> = batch.events.iter().map(|e| e.job_id).collect();
+        assert_eq!(ids, vec![1, 3]);
+        assert_eq!(batch.discarded, 2);
+        assert_eq!(
+            batch.entries,
+            vec![
+                json!({"Id": "0", "ReceiptHandle": "r0"}),
+                json!({"Id": "1", "ReceiptHandle": "r1"}),
+                json!({"Id": "2", "ReceiptHandle": "r2"}),
+                json!({"Id": "3", "ReceiptHandle": "r3"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_is_an_empty_batch() {
+        let batch = Batch::from(serde_json::from_str::<Reply>("{}").unwrap());
+        assert!(batch.events.is_empty() && batch.entries.is_empty());
+        assert_eq!(batch.discarded, 0);
     }
 
     /// The worked example of the AWS Signature Version 4 documentation (IAM ListUsers).

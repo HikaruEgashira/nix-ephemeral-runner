@@ -429,6 +429,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_saved_state_loads_unchanged() {
+        let dir = std::env::temp_dir().join(format!("round-trip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("queue.json");
+        let mut s = State::load(&path);
+        s.pending.insert(
+            key("acme/app", 1),
+            Pending {
+                repo: "acme/app".into(),
+                job_id: 1,
+                label: "self-2vcpu-ubuntu-2404".into(),
+                branch: "main".into(),
+                first_seen: 10,
+                created: Some(9),
+                not_before: 20,
+                attempts: 3,
+                checked: 11,
+            },
+        );
+        let unit = "gh-job-cli-2c-00000001";
+        let mut runner = idle(unit, 1);
+        runner.busy = true;
+        runner.assigned_job_id = Some(2);
+        s.runners.insert(unit.into(), runner);
+        s.finished.insert(key("acme/app", 3), 12);
+        s.save(&path).unwrap();
+        assert_eq!(State::load(&path), s);
+        // A second save replaces the first.
+        s.pending.clear();
+        s.save(&path).unwrap();
+        assert_eq!(State::load(&path), s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn reads_the_queue_of_the_python_dispatcher() {
         let dir = std::env::temp_dir().join(format!("legacy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
