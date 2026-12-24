@@ -142,6 +142,8 @@ struct Dispatcher {
     io: IoPace,
     metrics: Option<Metrics>,
     blocks: BTreeSet<&'static str>,
+    /// Why each job waited in the last selection, by `key`.
+    reasons: BTreeMap<String, &'static str>,
     sample: Sample,
     checked: u64,
     reported: u64,
@@ -408,6 +410,7 @@ impl Dispatcher {
         let begin = Instant::now();
         loop {
             self.blocks.clear();
+            self.reasons.clear();
             self.sample = Sample::read(&self.config, &self.state.runners);
             if !base.exists() {
                 return Ok(false); // The first base is still being built.
@@ -431,6 +434,7 @@ impl Dispatcher {
                 self.blocks.insert("blockHeadMs");
             }
             self.report(&out.refused, out.held, now);
+            self.reasons = out.reasons;
             if out.picks.is_empty() {
                 return Ok(false);
             }
@@ -559,12 +563,15 @@ impl Dispatcher {
             {
                 continue;
             }
-            metrics.start(Start {
-                started: started * 1000,
-                created: parse_rfc3339(&event.created).map(|t| t * 1000),
-                received: self.state.pending.get(&k).map(|p| p.first_seen * 1000),
-                launched: runner.started * 1000,
-            });
+            metrics.start(
+                &k,
+                Start {
+                    started: started * 1000,
+                    created: parse_rfc3339(&event.created).map(|t| t * 1000),
+                    received: self.state.pending.get(&k).map(|p| p.first_seen * 1000),
+                    launched: runner.started * 1000,
+                },
+            );
         }
     }
 
@@ -616,11 +623,19 @@ impl Dispatcher {
         let seen = Observation {
             queued: pending.clone().count() as u64,
             oldest_ms: pending
+                .clone()
                 .filter_map(|p| now.checked_sub(p.created.unwrap_or(p.first_seen) * 1000))
                 .max(),
             starting: measured(false),
             running: measured(true),
             blocks: self.blocks.clone(),
+            waits: pending
+                .map(|p| {
+                    let k = key(&p.repo, p.job_id);
+                    let reason = self.reasons.get(&k).copied();
+                    (k, reason)
+                })
+                .collect(),
             gauges,
             oom_kills,
         };
@@ -798,6 +813,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .as_ref()
                     .map(|_| Metrics::new(Path::new(METRICS_FILE), now_ms())),
                 blocks: BTreeSet::new(),
+                reasons: BTreeMap::new(),
                 sample: Sample::default(),
                 checked: 0,
                 reported: 0,
