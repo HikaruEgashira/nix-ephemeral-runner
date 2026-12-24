@@ -102,6 +102,8 @@ pub struct Limits {
 pub struct Metrics {
     pub label: String,
     pub repos: Vec<String>,
+    /// The commit this host runs, if known.
+    pub revision: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

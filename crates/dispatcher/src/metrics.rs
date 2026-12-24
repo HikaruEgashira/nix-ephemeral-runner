@@ -1,8 +1,10 @@
-//! Five-minute admission metrics of one label, published as numbers only (no repository or job
-//! names) to `<dir>/2vcpu.json`, which selected jobs see read-only.
+//! Five-minute admission metrics of one label, published as numbers and the dispatcher's own commit
+//! (no repository or job names) to `<dir>/2vcpu.json`, which selected jobs see read-only.
 //!
 //! The file is `{"version":1,"samples":[...]}`. A sample is published once, 30 s after its interval
 //! ends, and never changes afterwards; an interval the dispatcher did not see whole is left out.
+//! `revision` is the commit of the process that recorded the sample, or null; samples of earlier
+//! processes keep theirs, and samples from before the field existed have none.
 
 use crate::pool::Refusal;
 use serde_json::{json, Map, Value};
@@ -88,9 +90,10 @@ fn percentile(values: &mut [u64], q: f64) -> Value {
 }
 
 impl Window {
-    fn sample(mut self) -> Value {
+    fn sample(mut self, revision: Option<&str>) -> Value {
         let mut s = Map::new();
         s.insert("time".into(), json!(self.time));
+        s.insert("revision".into(), json!(revision));
         s.insert("queued".into(), json!(self.last.queued));
         s.insert("oldestMs".into(), json!(self.last.oldest_ms));
         s.insert("starting".into(), json!(self.last.starting));
@@ -120,6 +123,7 @@ impl Window {
 
 pub struct Metrics {
     path: PathBuf,
+    revision: Option<String>,
     samples: Vec<Value>,
     /// First interval seen whole; everything before it belongs to an earlier process.
     from: u64,
@@ -129,7 +133,7 @@ pub struct Metrics {
 
 impl Metrics {
     /// Continues the samples already published at `path`.
-    pub fn new(path: &Path, now: u64) -> Metrics {
+    pub fn new(path: &Path, now: u64, revision: Option<String>) -> Metrics {
         let samples = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -137,6 +141,7 @@ impl Metrics {
             .unwrap_or_default();
         Metrics {
             path: path.into(),
+            revision,
             samples,
             from: now - now % PERIOD + PERIOD,
             open: Vec::new(),
@@ -199,7 +204,9 @@ impl Metrics {
         if done.is_empty() {
             return Ok(false);
         }
-        self.samples.extend(done.into_iter().map(Window::sample));
+        let revision = self.revision.as_deref();
+        self.samples
+            .extend(done.into_iter().map(|w| w.sample(revision)));
         let oldest = time.saturating_sub(KEEP as u64 * PERIOD);
         self.samples
             .retain(|s| s["time"].as_u64().is_some_and(|t| t >= oldest));
@@ -234,7 +241,7 @@ mod tests {
             json!({"version":1,"samples":[{"time": t0 - PERIOD}]}).to_string(),
         )
         .unwrap();
-        let mut m = Metrics::new(&path, t0 + 100_000);
+        let mut m = Metrics::new(&path, t0 + 100_000, None);
         let seen = |running, blocked: bool| Observation {
             queued: 2,
             oldest_ms: Some(5),
@@ -277,6 +284,33 @@ mod tests {
             (&s["dispatchP95Ms"], &s["startupP95Ms"]),
             (&json!(4_000), &json!(0))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_sample_names_the_revision_that_recorded_it() {
+        let dir = std::env::temp_dir().join(format!("metrics-revision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("2vcpu.json");
+        let t0 = 1_000 * PERIOD;
+        let old = json!({"time": t0 - PERIOD, "queued": 1});
+        std::fs::write(&path, json!({"version": 1, "samples": [old]}).to_string()).unwrap();
+        // One process with a known commit, then one without: each publishes one interval.
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        for (from, revision) in [(t0, Some(commit)), (t0 + 2 * PERIOD, None)] {
+            let mut m = Metrics::new(&path, from + 1_000, revision.map(String::from));
+            for now in [from + PERIOD, from + 2 * PERIOD + GRACE + 1] {
+                m.observe(now, Observation::default()).unwrap();
+            }
+        }
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file["version"], 1);
+        let samples = file["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 3);
+        // A sample without the field stays as it was.
+        assert_eq!(samples[0], old);
+        assert_eq!(samples[1].get("revision"), Some(&json!(commit)));
+        assert_eq!(samples[2].get("revision"), Some(&Value::Null));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -158,7 +158,7 @@ rec {
               vcpu = 2;
               kind = "cli";
             };
-            inherit (cfg.metrics) repos;
+            inherit (cfg.metrics) repos revision;
           };
       slice = "ghrunner.slice";
       unitPrefix = cfg.unitPrefix;

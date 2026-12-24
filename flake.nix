@@ -32,7 +32,13 @@
         nix-ephemeral-runner = final.callPackage ./nix/package.nix { };
       };
 
-      nixosModules.default = ./nix/module.nix;
+      nixosModules.default =
+        { lib, ... }:
+        {
+          imports = [ ./nix/module.nix ];
+          # The commit of this flake; a dirty tree has none.
+          services.ephemeral-runner.metrics.revision = lib.mkDefault (self.rev or null);
+        };
 
       # `nix eval --json .#legacyPackages.x86_64-linux.exampleConfig > nix/tests/config.json` regenerates the fixture.
       legacyPackages = forAll (pkgs: {
