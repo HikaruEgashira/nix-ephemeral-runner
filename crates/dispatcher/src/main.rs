@@ -98,6 +98,41 @@ fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec
     })
 }
 
+fn save_state(state: &State, path: &Path) -> Result<(), String> {
+    state
+        .save(path)
+        .map_err(|e| format!("save {}: {e}", path.display()))
+}
+
+/// Applies a batch, saves the queue, and only then acknowledges the messages. When the save fails
+/// nothing is acknowledged, so SQS delivers the batch again.
+fn settle(
+    state: &mut State,
+    config: &Config,
+    path: &Path,
+    batch: aws::Batch,
+    now: u64,
+    acknowledge: impl FnOnce(Vec<serde_json::Value>) -> aws::Result<usize>,
+) -> Result<(), String> {
+    for event in &batch.events {
+        state.apply(config, event, now);
+    }
+    save_state(state, path)?;
+    if batch.discarded > 0 {
+        // Only the count: the body is untrusted.
+        log(
+            "messages_discarded",
+            serde_json::json!({ "count": batch.discarded }),
+        );
+    }
+    match acknowledge(batch.entries) {
+        Ok(0) => {}
+        Ok(failed) => log("ack_partial", serde_json::json!({ "failed": failed })),
+        Err(e) => log("ack_failed", serde_json::json!({ "error": e.to_string() })),
+    }
+    Ok(())
+}
+
 struct Dispatcher {
     config: Config,
     aws: Aws,
@@ -115,9 +150,7 @@ struct Dispatcher {
 
 impl Dispatcher {
     fn save(&self) -> Result<(), String> {
-        self.state
-            .save(&self.state_path)
-            .map_err(|e| format!("save {}: {e}", self.state_path.display()))
+        save_state(&self.state, &self.state_path)
     }
 
     fn live(&self) -> Option<BTreeSet<String>> {
@@ -602,7 +635,7 @@ impl Dispatcher {
     /// Receives up to two batches. Messages are deleted only after the queue is saved.
     fn receive(&mut self, wait: u32) -> Result<bool, String> {
         for wait in [wait, 0] {
-            let (events, entries) = match self.aws.receive(wait) {
+            let batch = match self.aws.receive(wait) {
                 Ok(batch) => batch,
                 Err(e) => {
                     log(
@@ -614,20 +647,19 @@ impl Dispatcher {
                     return Ok(false);
                 }
             };
-            let full = entries.len() == SQS_BATCH;
-            if entries.is_empty() {
+            let full = batch.entries.len() == SQS_BATCH;
+            if batch.entries.is_empty() {
                 return Ok(false);
             }
-            self.note_starts(&events);
-            for event in &events {
-                self.state.apply(&self.config, event, now_secs());
-            }
-            self.save()?;
-            match self.aws.acknowledge(entries) {
-                Ok(0) => {}
-                Ok(failed) => log("ack_partial", serde_json::json!({ "failed": failed })),
-                Err(e) => log("ack_failed", serde_json::json!({ "error": e.to_string() })),
-            }
+            self.note_starts(&batch.events);
+            settle(
+                &mut self.state,
+                &self.config,
+                &self.state_path,
+                batch,
+                now_secs(),
+                |entries| self.aws.acknowledge(entries),
+            )?;
             if !full {
                 return Ok(false);
             }
@@ -786,5 +818,77 @@ fn main() -> ExitCode {
             eprintln!("gh-runner-dispatcher: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config::from_json(include_str!("../../../nix/tests/config.json")).unwrap()
+    }
+
+    fn batch() -> aws::Batch {
+        aws::Batch {
+            events: vec![JobEvent {
+                action: Action::Queued,
+                repo: "acme/app".into(),
+                job_id: 1,
+                label: "self-2vcpu-ubuntu-2404".into(),
+                branch: "main".into(),
+                runner_name: String::new(),
+                created: String::new(),
+                started: String::new(),
+            }],
+            entries: vec![serde_json::json!({ "Id": "0", "ReceiptHandle": "r0" })],
+            discarded: 0,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_failed_save_acknowledges_nothing() {
+        let dir = temp_dir("settle-fail");
+        let path = dir.join("missing").join("queue.json");
+        let mut state = State::load(&path);
+        let mut acknowledged = false;
+        let result = settle(&mut state, &config(), &path, batch(), 10, |_| {
+            acknowledged = true;
+            Ok(0)
+        });
+        assert!(result.is_err());
+        assert!(!acknowledged);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_redelivered_message_does_not_queue_its_job_twice() {
+        let dir = temp_dir("settle-again");
+        let path = dir.join("queue.json");
+        let k = key("acme/app", 1);
+        let mut state = State::load(&path);
+        // The first deletion is refused by SQS, the second call fails, the third succeeds.
+        let replies = [Ok(1), Err(aws::Error::Other("timeout".into())), Ok(0)];
+        for (now, reply) in (10..).zip(replies) {
+            let mut entries = Vec::new();
+            settle(&mut state, &config(), &path, batch(), now, |e| {
+                // The job is on disk before its message is deleted.
+                assert!(State::load(&path).pending.contains_key(&k));
+                entries = e;
+                reply
+            })
+            .unwrap();
+            assert_eq!(entries, batch().entries);
+            assert_eq!(state.pending.len(), 1);
+            assert_eq!(state.pending[&k].first_seen, 10);
+        }
+        assert_eq!(State::load(&path), state);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
