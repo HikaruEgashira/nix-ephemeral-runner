@@ -18,6 +18,8 @@
     priorityRepos = [ "prio/*" ];
     repoCpuShare = 0.5;
     metrics.repos = [ "acme/app" ];
+    # The fixture must not change with every commit.
+    metrics.revision = null;
     branchCaps = [
       {
         repos = [ "acme/app" ];

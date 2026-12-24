@@ -336,6 +336,7 @@ to see the dispatcher configuration a host renders.
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
 | `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 2 of every 3 minutes). |
 | `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |
+| `metrics.revision` | commit of this flake | Commit recorded as `revision` in each sample; `null` when the flake's tree is dirty. A new commit restarts the dispatcher where metrics are on. |
 | `repoCpuShare` | `1.0` | Share of the CPU pool one non-priority repository may hold while others wait. |
 | `priorityRepos` | `[]` | Repository globs scheduled first and exempt from `repoCpuShare`. |
 | `branchCaps` | `[]` | Fixed concurrency caps (`repos`, `branchPrefix`, `max`) for branch prefixes in given repositories, also on an idle host. |
