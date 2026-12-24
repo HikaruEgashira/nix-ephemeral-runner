@@ -113,11 +113,15 @@ struct Dispatcher {
     stalls_reported: u64,
 }
 
+fn save(state: &State, path: &Path) -> Result<(), String> {
+    state
+        .save(path)
+        .map_err(|e| format!("save {}: {e}", path.display()))
+}
+
 impl Dispatcher {
     fn save(&self) -> Result<(), String> {
-        self.state
-            .save(&self.state_path)
-            .map_err(|e| format!("save {}: {e}", self.state_path.display()))
+        save(&self.state, &self.state_path)
     }
 
     fn live(&self) -> Option<BTreeSet<String>> {
@@ -602,7 +606,7 @@ impl Dispatcher {
     /// Receives up to two batches. Messages are deleted only after the queue is saved.
     fn receive(&mut self, wait: u32) -> Result<bool, String> {
         for wait in [wait, 0] {
-            let (events, entries) = match self.aws.receive(wait) {
+            let batch = match self.aws.receive(wait) {
                 Ok(batch) => batch,
                 Err(e) => {
                     log(
@@ -614,20 +618,30 @@ impl Dispatcher {
                     return Ok(false);
                 }
             };
-            let full = entries.len() == SQS_BATCH;
-            if entries.is_empty() {
+            let full = batch.entries.len() == SQS_BATCH;
+            if batch.entries.is_empty() {
                 return Ok(false);
             }
-            self.note_starts(&events);
-            for event in &events {
-                self.state.apply(&self.config, event, now_secs());
+            if batch.dropped > 0 {
+                // The count only: a body that does not parse is untrusted text.
+                log(
+                    "messages_dropped",
+                    serde_json::json!({ "dropped": batch.dropped, "received": batch.entries.len() }),
+                );
             }
-            self.save()?;
-            match self.aws.acknowledge(entries) {
-                Ok(0) => {}
-                Ok(failed) => log("ack_partial", serde_json::json!({ "failed": failed })),
-                Err(e) => log("ack_failed", serde_json::json!({ "error": e.to_string() })),
-            }
+            self.note_starts(&batch.events);
+            let (aws, path) = (&self.aws, &self.state_path);
+            self.state.commit(
+                &self.config,
+                &batch.events,
+                now_secs(),
+                |state| save(state, path),
+                || match aws.acknowledge(batch.entries) {
+                    Ok(0) => {}
+                    Ok(failed) => log("ack_partial", serde_json::json!({ "failed": failed })),
+                    Err(e) => log("ack_failed", serde_json::json!({ "error": e.to_string() })),
+                },
+            )?;
             if !full {
                 return Ok(false);
             }

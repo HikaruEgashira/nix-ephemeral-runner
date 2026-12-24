@@ -228,6 +228,24 @@ impl State {
             .retain(|_, seen| now.saturating_sub(*seen) < FINISHED_TTL);
     }
 
+    /// Applies one batch, saves it, and only then acknowledges its messages. When `save` fails the
+    /// messages stay in the queue and come back; `apply` makes the redelivery harmless.
+    pub fn commit<E>(
+        &mut self,
+        config: &Config,
+        events: &[JobEvent],
+        now: u64,
+        save: impl FnOnce(&State) -> Result<(), E>,
+        acknowledge: impl FnOnce(),
+    ) -> Result<(), E> {
+        for event in events {
+            self.apply(config, event, now);
+        }
+        save(self)?;
+        acknowledge();
+        Ok(())
+    }
+
     /// Queued jobs for which a new runner may start: per repository and label, only as many as
     /// queued jobs exceed runners that have not picked up a job yet. Jobs that have waited
     /// `head_wait_sec` go first, oldest first; the others follow by priority and age.
@@ -333,6 +351,56 @@ pub(crate) mod tests {
         // A late queued after in_progress does not requeue it.
         s.apply(&c, &ev(Action::Queued, 1, ""), 13);
         assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn a_batch_is_acknowledged_only_after_it_was_saved() {
+        let c = config();
+        let dir = std::env::temp_dir().join(format!("commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("queue.json");
+        let mut s = State {
+            version: 1,
+            ..State::default()
+        };
+        let unit = "gh-job-cli-2c-00000001";
+        s.runners.insert(unit.into(), idle(unit, 1));
+        let events = [
+            ev(Action::Queued, 1, ""),
+            ev(Action::Queued, 2, ""),
+            ev(Action::Completed, 3, ""),
+        ];
+
+        // The save fails: nothing is acknowledged, so SQS delivers the batch again.
+        let failed = s.commit(
+            &c,
+            &events,
+            10,
+            |s| s.save(&dir.join("missing/queue.json")),
+            || panic!("acknowledged without a saved state"),
+        );
+        assert!(failed.is_err());
+
+        // The second delivery adds nothing, and by the time of the acknowledgement the file holds
+        // the whole batch.
+        let mut acknowledged = None;
+        s.commit(
+            &c,
+            &events,
+            20,
+            |s| s.save(&path),
+            || acknowledged = Some(State::load(&path)),
+        )
+        .unwrap();
+        assert_eq!(s.pending.len(), 2);
+        assert_eq!(s.pending["acme/app#1"].first_seen, 10);
+        assert_eq!(acknowledged.as_ref(), Some(&s));
+
+        // Messages whose deletion failed come back too: still the same queue.
+        s.commit(&c, &events[..2], 30, |s| s.save(&path), || {})
+            .unwrap();
+        assert_eq!(acknowledged, Some(State::load(&path)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
