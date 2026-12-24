@@ -271,6 +271,11 @@ in
       example = [ "my-org/dashboard" ];
       description = "Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at /run/gh-runner-metrics/2vcpu.json. Empty: no metrics.";
     };
+    metrics.revision = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Commit recorded as `revision` in each metrics sample. The flake's module sets it to the flake's own commit, or null when the tree is dirty.";
+    };
     branchCaps = mkOption {
       type = types.listOf (
         types.submodule {

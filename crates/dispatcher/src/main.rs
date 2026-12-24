@@ -811,7 +811,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 metrics: config
                     .metrics
                     .as_ref()
-                    .map(|_| Metrics::new(Path::new(METRICS_FILE), now_ms())),
+                    .map(|m| Metrics::new(Path::new(METRICS_FILE), now_ms(), m.revision.clone())),
                 blocks: BTreeSet::new(),
                 reasons: BTreeMap::new(),
                 sample: Sample::default(),
