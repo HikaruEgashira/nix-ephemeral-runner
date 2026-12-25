@@ -182,7 +182,7 @@ throwaway CA whose key is destroyed after signing. IAM Roles Anywhere exchanges 
 credentials of a role that can only receive from the queue and call the broker's function URL.
 
 **Broker.** The broker holds the GitHub App key (SSM). Before registering a runner it checks that the
-owner is served, the job is queued right now, the job's single label is a host label, the runner name
+repository is served (its owner, and optionally a [per-repository allow-list](broker/README.md#sharing-an-aws-account)), the job is queued right now, the job's single label is a host label, the runner name
 matches that label, and, for old or retried jobs, that the workflow run attempt is still open. It can
 read and delete only runners whose names it issued. A process that gains host root can use the key
 while it runs there, but cannot copy it, and can do no more than register a runner for a job that is
@@ -376,6 +376,7 @@ the work folder at `/w/<id>` (short enough for Unix socket paths).
 nix develop                      # cargo, clippy, rustfmt, shellcheck, node, opentofu
 cargo test --workspace
 node --test broker/aws/lambda/index.spec.mjs
+(cd broker/aws/terraform && tofu init -backend=false && tofu test)
 nix build .#legacyPackages.x86_64-linux.acceptance.driver && ./result/bin/nixos-test-driver  # real base and slot (KVM, internet)
 nix flake check -L               # package (shellcheck), lib checks, fixture, VM test (x86_64-linux, KVM)
 nix build .#formal-check         # TLC on every model configuration

@@ -17,6 +17,13 @@ locals {
       for owner, arn in var.lent_apps : owner if split(":", arn)[4] == account
     ]
   }
+  # What the rule accepts per owner: the listed repositories, or all of the owner's.
+  accepted_repositories = {
+    for owner in var.owners : owner => jsondecode(contains(keys(var.repositories), owner)
+      ? jsonencode([for name in var.repositories[owner] : "${owner}/${name}"])
+    : jsonencode([{ prefix = "${owner}/" }]))
+  }
+  own_owners = [for owner in var.owners : owner if !contains(keys(var.lent_apps), owner)]
   job_detail = {
     action       = ["queued", "in_progress", "completed"]
     workflow_job = { labels = var.labels }
@@ -43,12 +50,16 @@ resource "aws_cloudwatch_event_rule" "queued" {
     "$or" = concat(
       [for account, owners in local.forward_owners : {
         account = [account]
-        detail  = merge(local.job_detail, { repository = { full_name = [for owner in owners : { prefix = "${owner}/" }] } })
+        detail  = merge(local.job_detail, { repository = { full_name = flatten([for owner in owners : try(local.accepted_repositories[owner], [{ prefix = "${owner}/" }])]) } })
       }],
       [{
         # jsondecode: the two branches have different types.
         account = jsondecode(length(var.forwarders) > 0 ? jsonencode([{ "anything-but" = keys(var.forwarders) }]) : jsonencode([data.aws_caller_identity.current.account_id]))
-        detail = merge(local.job_detail, jsondecode(length(var.lent_apps) > 0 ? jsonencode({
+        # With an allow-list, only this App's served owners pass; without one, every owner that is not lent
+        # (the host ignores those it does not serve).
+        detail = merge(local.job_detail, jsondecode(length(var.repositories) > 0 && length(local.own_owners) > 0 ? jsonencode({
+          repository = { full_name = flatten([for owner in local.own_owners : local.accepted_repositories[owner]]) }
+          }) : length(var.lent_apps) > 0 ? jsonencode({
           repository = { full_name = [{ "anything-but" = { prefix = [for owner in keys(var.lent_apps) : "${owner}/"] } }] }
         }) : "{}"))
       }],
@@ -107,6 +118,7 @@ data "archive_file" "broker" {
 
 resource "aws_iam_role" "broker" {
   name                 = "${var.name}-broker"
+  path                 = var.role_path
   permissions_boundary = var.permissions_boundary
   assume_role_policy = jsonencode({
     Version   = "2012-10-17"
@@ -145,7 +157,7 @@ resource "aws_lambda_function" "broker" {
   memory_size      = 256
   timeout          = 170 # stays under the 3-minute sweep rate
   environment {
-    variables = {
+    variables = merge({
       OWNERS            = join(",", var.owners)
       LENT_APPS         = jsonencode(var.lent_apps)
       APP_ID_PARAMETER  = var.app_id_parameter.name
@@ -155,6 +167,20 @@ resource "aws_lambda_function" "broker" {
       LABEL_PREFIX      = var.label_prefix
       LABEL_OS          = var.label_os
       UNIT_PREFIX       = var.unit_prefix
+      },
+      length(var.sweep_interval_minutes) > 0 ? { SWEEP_INTERVAL_MINUTES = jsonencode(var.sweep_interval_minutes) } : {},
+      length(var.repositories) > 0 ? { REPOSITORIES = jsonencode(var.repositories) } : {},
+    )
+  }
+  lifecycle {
+    # A misspelled owner would silently keep the default interval, or serve every repository.
+    precondition {
+      condition     = length(setsubtract(keys(var.sweep_interval_minutes), var.owners)) == 0
+      error_message = "Every owner in sweep_interval_minutes must be in owners."
+    }
+    precondition {
+      condition     = length(setsubtract(keys(var.repositories), var.owners)) == 0
+      error_message = "Every owner in repositories must be in owners."
     }
   }
   depends_on = [aws_cloudwatch_log_group.broker, aws_iam_role_policy.broker]
@@ -166,7 +192,8 @@ resource "aws_lambda_function_url" "broker" {
 }
 
 # Lost webhooks (and a host restart that dropped its queue) are recovered by re-enqueueing jobs
-# still queued after two minutes: every 3 minutes for this App's owners, every LENT_SWEEP_HOURS for lent ones.
+# still queued after two minutes: every 3 minutes for this App's owners and every 3 hours for lent ones,
+# unless var.sweep_interval_minutes sets the owner's interval.
 resource "aws_cloudwatch_event_rule" "sweep" {
   name                = "${var.name}-sweep"
   schedule_expression = "rate(3 minutes)"
@@ -213,6 +240,7 @@ resource "aws_rolesanywhere_trust_anchor" "host" {
 
 resource "aws_iam_role" "host" {
   name                 = "${var.name}-host"
+  path                 = var.role_path
   max_session_duration = 3600
   permissions_boundary = var.permissions_boundary
   assume_role_policy = jsonencode({

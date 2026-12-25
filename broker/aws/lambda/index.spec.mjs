@@ -7,7 +7,7 @@ const OWNERS = ['example-owner', 'lent-org'];
 process.env.OWNERS = OWNERS.join(',');
 process.env.LENT_APPS = JSON.stringify({ 'lent-org': 'arn:aws:lambda:us-east-1:222222222222:function:lent-runners-token' });
 process.env.HOST_ROLE_NAME = 'runners-host';
-const { checkJitRequest, checkRepo, jitBody, callerAllowed, queuedEvent, handler, BadRequest, SWEEP_RUN_STATUSES, pool, deps, lentApps, OPS, sweepsLent, LENT_SWEEP_HOURS } = await import('./index.mjs');
+const { checkJitRequest, checkRepo, jitBody, callerAllowed, queuedEvent, handler, BadRequest, SWEEP_RUN_STATUSES, pool, deps, lentApps, OPS, sweepDue, LENT_SWEEP_MINUTES } = await import('./index.mjs');
 
 const ok = { repo: 'example-owner/dotfiles', job_id: 42, label: 'self-2vcpu-ubuntu-2404', name: 'gh-job-cli-2c-0123abcd' };
 
@@ -204,13 +204,16 @@ test('a refused loan fails the request instead of falling back to another App', 
 
 test('lent owners are swept once every few hours, by one rate(3 minutes) invocation', () => {
   // Every listing is an api.request in the owner's audit log; their jobs arrive forwarded.
-  assert.equal(LENT_SWEEP_HOURS, 3);
+  assert.equal(LENT_SWEEP_MINUTES, 180);
   let hits = 0;
   const start = Date.parse('2026-11-17T00:01:00Z');
-  for (let t = start; t < start + 24 * 3600e3; t += 180e3) if (sweepsLent(new Date(t).toISOString())) hits++;
-  assert.equal(hits, 24 / LENT_SWEEP_HOURS);
-  assert.equal(sweepsLent('2026-11-17T01:01:00Z'), false);
-  assert.equal(sweepsLent(undefined), false);
+  for (let t = start; t < start + 24 * 3600e3; t += 180e3) if (sweepDue('lent-org', new Date(t).toISOString())) hits++;
+  assert.equal(hits, 24 * 60 / LENT_SWEEP_MINUTES);
+  assert.equal(sweepDue('lent-org', '2026-11-17T01:01:00Z'), false);
+  assert.equal(sweepDue('lent-org', undefined), false);
+  // This App's owners are swept by every invocation.
+  assert.equal(sweepDue('example-owner', '2026-11-17T01:01:00Z'), true);
+  assert.equal(sweepDue('example-owner', undefined), true);
 });
 
 test('a sweep outside the lent window never asks the lent App or lists its runs', async () => {
@@ -246,4 +249,103 @@ test("a lent owner's failed loan does not stop the sweep of the other owners", a
   } finally { process.env.OWNERS = OWNERS.join(','); console.error = original; }
   assert.ok(errors.some(l => l.includes('"sweep_error"') && l.includes('lent-org')), JSON.stringify(errors));
   assert.ok(!(result instanceof Error) || !/422/.test(result.message), String(result?.message));
+});
+
+// Runs fn with the given environment variables, then restores them.
+async function withEnv(vars, fn) {
+  const before = Object.fromEntries(Object.keys(vars).map(name => [name, process.env[name]]));
+  Object.assign(process.env, vars);
+  try { return await fn(); } finally {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+}
+
+test('an owner with its own interval is swept once per interval, whichever App serves it', async () => {
+  await withEnv({ SWEEP_INTERVAL_MINUTES: JSON.stringify({ 'example-owner': 60, 'lent-org': 3 }) }, () => {
+    const start = Date.parse('2026-11-17T00:02:00Z');
+    const hits = { 'example-owner': 0, 'lent-org': 0 };
+    for (let t = start; t < start + 24 * 3600e3; t += 180e3) {
+      for (const owner of OWNERS) if (sweepDue(owner, new Date(t).toISOString())) hits[owner]++;
+    }
+    assert.deepEqual(hits, { 'example-owner': 24, 'lent-org': 480 });
+  });
+});
+
+test('an owner in the allow-list is served only for its listed repositories', async () => {
+  await withEnv({ REPOSITORIES: JSON.stringify({ 'lent-org': ['ci'] }) }, async () => {
+    assert.equal(checkRepo('lent-org/ci'), 'lent-org/ci');
+    assert.equal(checkRepo('example-owner/anything'), 'example-owner/anything');
+    let asked = 0;
+    deps.invoke = async () => { asked++; return { token: 'lent' }; };
+    const calls = fakeGitHub(() => null);
+    const repo = 'lent-org/app';
+    for (const [op, request] of Object.entries({
+      jit: { ...ok, repo }, runner: { repo, runner_id: 1 }, release: { repo, runner_id: 1 }, jobs: { repo, job_ids: [1] },
+    })) {
+      await assert.rejects(async () => OPS[op](request), e => e instanceof BadRequest && e.status === 403, op);
+    }
+    assert.equal(asked, 0);
+    assert.deepEqual(calls, []);
+  });
+});
+
+// GitHub stand-in for a sweep: each installation reaches every repository in `repos`, and each repository has
+// one run with one job queued long ago. Records the request bodies of the installation tokens.
+function fakeSweep(installations, repos) {
+  const tokens = [], listed = new Set();
+  globalThis.fetch = async (url, init) => {
+    const { pathname } = new URL(url);
+    if (pathname === '/app/installations') return Response.json(installations.map((login, id) => ({ id: id + 1, account: { login } })));
+    if (pathname.endsWith('/access_tokens')) {
+      const owner = installations[Number(pathname.split('/')[3]) - 1];
+      tokens.push({ owner, ...JSON.parse(init.body) });
+      return Response.json({ token: owner });
+    }
+    if (pathname === '/installation/repositories') {
+      const owner = init.headers.authorization.replace('Bearer ', '');
+      return Response.json({ repositories: repos.filter(r => r.startsWith(`${owner}/`)).map(r => ({ full_name: r, owner: { login: owner } })) });
+    }
+    const [, , owner, name] = pathname.split('/');
+    listed.add(`${owner}/${name}`);
+    if (pathname.endsWith('/actions/runs')) return Response.json({ workflow_runs: url.includes('status=queued') ? [{ id: 1, head_branch: 'main' }] : [] });
+    return Response.json({ jobs: [{ id: 1, run_id: 1, status: 'queued', labels: [ok.label], created_at: '2026-01-01T00:00:00Z' }] });
+  };
+  return { tokens, listed };
+}
+
+test('the sweep lists, asks tokens for and enqueues only due owners and allowed repositories', async () => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const key = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } }).privateKey;
+  const original = { ...deps };
+  deps.appCredentials = async () => ({ id: '1', key });
+  deps.invoke = async () => ({ token: 'lent-org' });
+  let enqueued;
+  deps.enqueue = async (events) => { enqueued = events.map(e => e.detail.repository.full_name).sort(); };
+  const repos = ['example-owner/app', 'example-owner/other', 'second-owner/any', 'lent-org/ci', 'lent-org/other'];
+  const run = async (time) => {
+    const github = fakeSweep(['example-owner', 'second-owner', 'stranger'], repos);
+    await handler({ source: 'aws.events', time });
+    assert.deepEqual([...github.listed].sort(), enqueued);
+    return github.tokens;
+  };
+  const read = { actions: 'read', metadata: 'read' };
+  try {
+    await withEnv({ OWNERS: 'example-owner,second-owner,lent-org' }, async () => {
+      // No new variable: the token requests and repositories of earlier releases.
+      assert.deepEqual(await run('2026-11-17T01:01:00Z'), [{ owner: 'example-owner', permissions: read }, { owner: 'second-owner', permissions: read }]);
+      assert.deepEqual(enqueued, ['example-owner/app', 'example-owner/other', 'second-owner/any']);
+
+      await withEnv({
+        REPOSITORIES: JSON.stringify({ 'example-owner': ['app'], 'lent-org': ['ci'] }),
+        SWEEP_INTERVAL_MINUTES: JSON.stringify({ 'example-owner': 180, 'lent-org': 3 }),
+      }, async () => {
+        assert.deepEqual(await run('2026-11-17T01:01:00Z'), [{ owner: 'second-owner', permissions: read }]);
+        assert.deepEqual(enqueued, ['lent-org/ci', 'second-owner/any']);
+        assert.deepEqual(await run('2026-11-17T03:01:00Z'), [{ owner: 'example-owner', repositories: ['app'], permissions: read }, { owner: 'second-owner', permissions: read }]);
+        assert.deepEqual(enqueued, ['example-owner/app', 'lent-org/ci', 'second-owner/any']);
+      });
+    });
+  } finally { Object.assign(deps, original); }
 });

@@ -16,7 +16,11 @@
 // App's key never leaves its account; a function there lends one-hour tokens narrowed
 // to one repository or to Actions read access, and that account forwards its owners'
 // workflow_job events to this account's event bus. Their runs are swept only every
-// LENT_SWEEP_HOURS: every listing is an api.request in the owner's audit log.
+// LENT_SWEEP_MINUTES unless SWEEP_INTERVAL_MINUTES says otherwise: every listing is an
+// api.request in the owner's audit log.
+//
+// Owners in REPOSITORIES are served only for the repositories listed there: every operation
+// refuses the others, and the sweep neither lists nor enqueues their jobs.
 import { createSign } from 'node:crypto';
 // The AWS SDK ships with the Lambda runtime; load it lazily so the spec runs without it.
 
@@ -34,6 +38,17 @@ let ssm, sqs, app, lambda;
 
 // owner -> ARN of the function that lends that owner's App tokens.
 export const lentApps = () => JSON.parse(env.LENT_APPS || '{}');
+
+// Repository names served for an owner in REPOSITORIES (owner -> names), or undefined when all are.
+function allowedNames(owner) {
+  const allowed = JSON.parse(env.REPOSITORIES || '{}');
+  return Object.hasOwn(allowed, owner) ? allowed[owner] : undefined;
+}
+
+export function servesRepo(repo) {
+  const [owner, name] = repo.split('/');
+  return owners().includes(owner) && (allowedNames(owner)?.includes(name) ?? true);
+}
 
 // Seams for the spec; production uses the AWS SDK that ships with the Lambda runtime.
 export const deps = {
@@ -64,6 +79,14 @@ export const deps = {
     }
     if (failed) throw new Error(`sweep: ${failed}/${events.length} messages unacknowledged by SQS`);
   },
+  async appCredentials() {
+    const { SSMClient, GetParametersCommand } = await import('@aws-sdk/client-ssm');
+    ssm ??= new SSMClient({});
+    const names = [env.APP_ID_PARAMETER, env.APP_KEY_PARAMETER];
+    const { Parameters } = await ssm.send(new GetParametersCommand({ Names: names, WithDecryption: true }));
+    const [id, appSecret] = names.map((name) => Parameters.find((p) => p.Name === name).Value);
+    return { id, key: Buffer.from(appSecret, 'base64').toString() };
+  },
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => Date.now(),
 };
@@ -81,22 +104,10 @@ export class BadRequest extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
 
-async function credentials() {
-  if (!app) {
-    const { SSMClient, GetParametersCommand } = await import('@aws-sdk/client-ssm');
-    ssm ??= new SSMClient({});
-    const names = [env.APP_ID_PARAMETER, env.APP_KEY_PARAMETER];
-    const { Parameters } = await ssm.send(new GetParametersCommand({ Names: names, WithDecryption: true }));
-    const [id, appSecret] = names.map((name) => Parameters.find((p) => p.Name === name).Value);
-    app = { id, key: Buffer.from(appSecret, 'base64').toString() };
-  }
-  return app;
-}
-
 const b64url = (data) => Buffer.from(data).toString('base64url');
 
 async function appJwt() {
-  const { id, key } = await credentials();
+  const { id, key } = app ??= await deps.appCredentials();
   const now = Math.floor(Date.now() / 1000);
   const unsigned = `${b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64url(JSON.stringify({ iat: now - 60, exp: now + 540, iss: id }))}`;
   return `${unsigned}.${createSign('RSA-SHA256').update(unsigned).sign(key, 'base64url')}`;
@@ -143,6 +154,7 @@ async function repoToken(repo, permissions) {
 export function checkRepo(repo) {
   if (typeof repo !== 'string' || !REPO_RE.test(repo)) throw new BadRequest('invalid repo');
   if (!owners().includes(repo.split('/')[0])) throw new BadRequest(`owner of ${repo} is not served`, 403);
+  if (!servesRepo(repo)) throw new BadRequest(`${repo} is not served`, 403);
   return repo;
 }
 
@@ -291,17 +303,17 @@ export async function pool(items, limit, fn) {
 
 const READ_ACTIONS = { actions: 'read', metadata: 'read' };
 
-// Repositories of owners served through a lent App, each with that App's Actions-read token.
-async function lentRepos() {
+// Repositories of owners served through a lent App and due now, each with that App's Actions-read token.
+async function lentRepos(time) {
   const repos = [];
   for (const owner of Object.keys(lentApps())) {
-    if (!owners().includes(owner)) continue;
+    if (!owners().includes(owner) || !sweepDue(owner, time)) continue;
     // One owner's refusal (e.g. a renamed repository in the lender's list makes GitHub answer 422) must not
     // stop the sweep of the other owners.
     try {
       const token = await lentToken(owner, { permissions: READ_ACTIONS });
       for await (const repo of pages('/installation/repositories', token, 'repositories')) {
-        if (!repo.archived && repo.owner.login === owner) repos.push({ repo: repo.full_name, token });
+        if (!repo.archived && repo.owner.login === owner && servesRepo(repo.full_name)) repos.push({ repo: repo.full_name, token });
       }
     } catch (error) {
       console.error(JSON.stringify({ event_type: 'sweep_error', owner, message: String(error?.message || error) }));
@@ -310,26 +322,47 @@ async function lentRepos() {
   return repos;
 }
 
-// Lent owners' runs are swept once every LENT_SWEEP_HOURS (UTC hours divisible by it), by the one
-// rate(3 minutes) invocation that falls in the first three minutes of such an hour.
-export const LENT_SWEEP_HOURS = 3;
-export function sweepsLent(time) {
-  const t = new Date(time);
-  return !Number.isNaN(t.getTime()) && t.getUTCHours() % LENT_SWEEP_HOURS === 0 && t.getUTCMinutes() < 3;
+// The schedule invokes the sweep every SWEEP_RATE_MINUTES (aws_cloudwatch_event_rule.sweep).
+export const SWEEP_RATE_MINUTES = 3;
+export const LENT_SWEEP_MINUTES = 180;
+
+// Whether this invocation sweeps the owner. An owner's interval is SWEEP_INTERVAL_MINUTES[owner]; without one,
+// this App's owners are swept by every invocation and lent ones every LENT_SWEEP_MINUTES. Intervals count from
+// 00:00 UTC on 1970-01-01, and the one invocation in the first SWEEP_RATE_MINUTES of an interval does the sweep.
+export function sweepDue(owner, time) {
+  const intervals = JSON.parse(env.SWEEP_INTERVAL_MINUTES || '{}');
+  const interval = Object.hasOwn(intervals, owner) ? intervals[owner]
+    : Object.hasOwn(lentApps(), owner) ? LENT_SWEEP_MINUTES : SWEEP_RATE_MINUTES;
+  if (interval <= SWEEP_RATE_MINUTES) return true;
+  // An unreadable time gives NaN, which is never due.
+  return Math.floor(Date.parse(time) / 60000) % interval < SWEEP_RATE_MINUTES;
+}
+
+// Repositories of this App's owners that are due now. Installations are not listed when none is.
+async function ownRepos(time) {
+  const due = owners().filter((owner) => !(owner in lentApps()) && sweepDue(owner, time));
+  const repos = [];
+  if (due.length === 0) return repos;
+  const jwt = await appJwt();
+  for await (const installation of pages('/app/installations', jwt)) {
+    const owner = installation.account.login;
+    if (!due.includes(owner)) continue;
+    // Like the tokens of the operations, this one reaches no repository outside the allow-list.
+    const names = allowedNames(owner);
+    const { token } = await github(`/app/installations/${installation.id}/access_tokens`, jwt, {
+      body: { ...(names && { repositories: names }), permissions: READ_ACTIONS },
+    });
+    for await (const repo of pages('/installation/repositories', token, 'repositories')) {
+      if (!repo.archived && servesRepo(repo.full_name)) repos.push({ repo: repo.full_name, token });
+    }
+  }
+  return repos;
 }
 
 async function sweep(time) {
   const now = Date.now();
   const found = [];
-  const repos = sweepsLent(time) ? await lentRepos() : [];
-  const jwt = await appJwt();
-  for await (const installation of pages('/app/installations', jwt)) {
-    if (!owners().includes(installation.account.login) || installation.account.login in lentApps()) continue;
-    const { token } = await github(`/app/installations/${installation.id}/access_tokens`, jwt, { body: { permissions: READ_ACTIONS } });
-    for await (const repo of pages('/installation/repositories', token, 'repositories')) {
-      if (!repo.archived) repos.push({ repo: repo.full_name, token });
-    }
-  }
+  const repos = [...await lentRepos(time), ...await ownRepos(time)];
   // Five run listings per repository done one at a time exceeded the 120 s timeout, so no sweep finished.
   await pool(repos, SWEEP_CONCURRENCY, async ({ repo, token }) => {
     try {
