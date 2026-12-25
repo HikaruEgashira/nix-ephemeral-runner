@@ -54,6 +54,7 @@ jobs:
           nix run nixpkgs#opentofu -- fmt -check -recursive
           nix run nixpkgs#opentofu -- init -backend=false -input=false
           nix run nixpkgs#opentofu -- validate
+          nix run nixpkgs#opentofu -- test
 
   formal:
     runs-on: ubuntu-24.04
