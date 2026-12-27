@@ -12,7 +12,7 @@
 use gh_runner_core::{parse_unit_name, protocol, Action, Config, JobEvent, Kind};
 use gh_runner_dispatcher::aws::{self, now_secs, parse_rfc3339, Aws};
 use gh_runner_dispatcher::metrics::{block, Metrics, Observation, Start};
-use gh_runner_dispatcher::pool::{self, Sample};
+use gh_runner_dispatcher::pool::{self, IdleMeter, Sample};
 use gh_runner_dispatcher::select::{select, Head, IoPace, Pick};
 use gh_runner_dispatcher::state::{key, Runner, State};
 use gh_runner_dispatcher::{live_units, parse_cpus, unit_command};
@@ -145,6 +145,7 @@ struct Dispatcher {
     /// Why each job waited in the last selection, by `key`.
     reasons: BTreeMap<String, &'static str>,
     sample: Sample,
+    idle: IdleMeter,
     checked: u64,
     reported: u64,
     stalls_reported: u64,
@@ -411,7 +412,12 @@ impl Dispatcher {
         loop {
             self.blocks.clear();
             self.reasons.clear();
-            self.sample = Sample::read(&self.config, &self.state.runners);
+            self.sample = Sample::read(
+                &self.config,
+                &self.state.runners,
+                &mut self.idle,
+                now_secs(),
+            );
             if !base.exists() {
                 return Ok(false); // The first base is still being built.
             }
@@ -541,7 +547,8 @@ impl Dispatcher {
             "waiting",
             serde_json::json!({ "pending": self.state.pending.len(), "oldest": oldest.map(|t| now.saturating_sub(t)), "held": held,
                 "runners": self.state.runners.len(), "reasons": reasons, "head": self.head.as_ref().map(|h| &h.key),
-                "slice_gib": self.sample.slice_gib, "available_gib": self.sample.mem_available_gib, "io": self.sample.io_full_avg10 }),
+                "slice_gib": self.sample.slice_gib, "available_gib": self.sample.mem_available_gib, "io": self.sample.io_full_avg10,
+                "cpu": self.sample.cpu_some_avg10, "idle_cpus": self.sample.cpu_idle.map(|i| i.cpus) }),
         );
     }
 
@@ -710,7 +717,8 @@ impl Dispatcher {
 
 fn plan(config: &Config, state: &State) -> serde_json::Value {
     let now = now_secs();
-    let sample = Sample::read(config, &state.runners);
+    // One reading gives no idle time, so high CPU pressure refuses here.
+    let sample = Sample::read(config, &state.runners, &mut IdleMeter::default(), now);
     let out = select(
         config,
         state,
@@ -815,6 +823,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 blocks: BTreeSet::new(),
                 reasons: BTreeMap::new(),
                 sample: Sample::default(),
+                idle: IdleMeter::default(),
                 checked: 0,
                 reported: 0,
                 stalls_reported: 0,

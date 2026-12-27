@@ -12,6 +12,8 @@ pub struct Sample {
     /// `MemAvailable` in GiB, `None` when it could not be read.
     pub mem_available_gib: Option<f64>,
     pub cpu_some_avg10: Option<f64>,
+    /// How idle the job CPUs were lately, `None` without two readings close enough together.
+    pub cpu_idle: Option<CpuIdle>,
     pub memory_full_avg10: Option<f64>,
     pub io_full_avg10: Option<f64>,
     /// Working set of the runner slice, `None` before its first unit.
@@ -20,6 +22,80 @@ pub struct Sample {
     pub units_gib: BTreeMap<String, f64>,
     /// Units with current memory stalls and local MemoryMax hits.
     pub memory_stalls: BTreeMap<String, MemoryStall>,
+}
+
+/// Idle time of the job CPUs since `since` (Unix seconds), in whole CPUs' worth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuIdle {
+    pub cpus: f64,
+    pub since: u64,
+}
+
+/// Idle and total time of each CPU since boot, in ticks, as read at `at` (Unix seconds).
+#[derive(Clone, Debug, PartialEq)]
+struct CpuTimes {
+    at: u64,
+    cpus: BTreeMap<u32, (u64, u64)>,
+}
+
+/// Shortest and longest time over which idle CPUs are measured. The longest covers one empty
+/// long poll of the queue (20 s) between two readings.
+const IDLE_MIN: u64 = 5;
+const IDLE_MAX: u64 = 30;
+
+/// The last readings of `/proc/stat`. `older` is at least `IDLE_MIN` before `newer`, so a reading
+/// can be compared with one of them however often the host is read.
+#[derive(Clone, Debug, Default)]
+pub struct IdleMeter {
+    older: Option<CpuTimes>,
+    newer: Option<CpuTimes>,
+}
+
+impl IdleMeter {
+    pub fn read(&mut self, stat: Option<&str>, cpus: &[u32], now: u64) -> Option<CpuIdle> {
+        let current = CpuTimes {
+            at: now,
+            cpus: cpu_times(stat?),
+        };
+        // The latest reading that is old enough; a clock that went backwards fits none.
+        let far = |t: &&CpuTimes| now.checked_sub(t.at).is_some_and(|age| age >= IDLE_MIN);
+        let base = [&self.newer, &self.older]
+            .into_iter()
+            .flatten()
+            .find(far)
+            .cloned();
+        let turn = self
+            .newer
+            .as_ref()
+            .is_none_or(|t| now.checked_sub(t.at).is_none_or(|age| age >= IDLE_MIN));
+        if turn {
+            self.older = self.newer.replace(current.clone());
+        }
+        let base = base.filter(|t| now - t.at <= IDLE_MAX)?;
+        let mut idle = 0.0;
+        for cpu in cpus {
+            let (before, after) = (base.cpus.get(cpu)?, current.cpus.get(cpu)?);
+            let total = after.1.checked_sub(before.1).filter(|t| *t > 0)?;
+            // `iowait` may go down.
+            idle += after.0.saturating_sub(before.0).min(total) as f64 / total as f64;
+        }
+        Some(CpuIdle {
+            cpus: idle,
+            since: base.at,
+        })
+    }
+}
+
+/// Idle (with `iowait`) and total ticks per CPU. `guest` time is already part of `user`.
+fn cpu_times(stat: &str) -> BTreeMap<u32, (u64, u64)> {
+    stat.lines()
+        .filter_map(|line| {
+            let mut fields = line.strip_prefix("cpu")?.split(' ');
+            let cpu = fields.next()?.parse().ok()?;
+            let ticks: Vec<u64> = fields.take(8).map_while(|v| v.parse().ok()).collect();
+            (ticks.len() == 8).then(|| (cpu, (ticks[3] + ticks[4], ticks.iter().sum())))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +186,12 @@ pub fn mem_available_gib(meminfo: &str) -> Option<f64> {
 }
 
 impl Sample {
-    pub fn read(config: &Config, runners: &BTreeMap<String, Runner>) -> Sample {
+    pub fn read(
+        config: &Config,
+        runners: &BTreeMap<String, Runner>,
+        meter: &mut IdleMeter,
+        now: u64,
+    ) -> Sample {
         let slice = Path::new("/sys/fs/cgroup").join(&config.slice);
         let read = |path: &str| std::fs::read_to_string(path).ok();
         let mut sample = Sample {
@@ -118,6 +199,7 @@ impl Sample {
             cpu_some_avg10: read("/proc/pressure/cpu")
                 .as_deref()
                 .and_then(|t| psi_avg10(t, "some")),
+            cpu_idle: meter.read(read("/proc/stat").as_deref(), &config.cpus, now),
             memory_full_avg10: read("/proc/pressure/memory")
                 .as_deref()
                 .and_then(|t| psi_avg10(t, "full")),
@@ -309,6 +391,20 @@ pub fn branch_share(
     Ok(())
 }
 
+/// Whether the job CPUs had a unit's vCPUs idle lately, after all units started since then took
+/// theirs. Host CPU pressure alone does not say so: the kernel leaves idle CPUs out of the average,
+/// so one job with more threads than its pinned CPUs or its quota raises it on an idle host.
+fn has_idle_cpus(config: &Config, runners: &[&Runner], sample: &Sample, size: &Size) -> bool {
+    sample.cpu_idle.is_some_and(|idle| {
+        let recent: u32 = runners
+            .iter()
+            .filter(|r| r.started >= idle.since)
+            .map(|r| size_of(config, r).map_or(r.cpus.len() as u32, |s| s.vcpu))
+            .sum();
+        idle.cpus >= f64::from(recent + size.vcpu)
+    })
+}
+
 /// Decides whether a unit of `size` for `repo`/`branch` may start now, and
 /// which CPUs it gets. `hold` is room that must stay free after it. `waiting_others` says whether jobs of other
 /// repositories are queued (the per-repository CPU share applies only then).
@@ -337,7 +433,9 @@ pub fn admit(
     {
         return Err(Refusal::Pressure("memory"));
     }
-    if over(sample.cpu_some_avg10, p.cpu_some_avg10_max) {
+    if over(sample.cpu_some_avg10, p.cpu_some_avg10_max)
+        && !has_idle_cpus(config, runners, sample, size)
+    {
         return Err(Refusal::Pressure("cpu"));
     }
     if over(sample.io_full_avg10, p.io_full_avg10_max) {
@@ -524,6 +622,85 @@ mod tests {
             admit(&c, &[], &s, size, "acme/app", "main", false, NONE, 0),
             Err(Refusal::Floor)
         );
+    }
+
+    fn stat(cpus: &[(u64, u64)]) -> String {
+        let mut text = "cpu  1 2 3 4 5 6 7 8 9 10\n".to_string();
+        for (cpu, (busy, idle)) in cpus.iter().enumerate() {
+            text += &format!("cpu{cpu} {busy} 0 0 {idle} 0 0 0 0 7 0\n");
+        }
+        text + "intr 1 2 3\n"
+    }
+
+    #[test]
+    fn idle_cpus_are_measured_between_two_readings() {
+        let mut meter = IdleMeter::default();
+        let mut read = |text: &str, now| meter.read(Some(text), &[0, 1], now);
+        assert_eq!(read(&stat(&[(0, 0), (0, 0), (0, 0)]), 100), None);
+        // Too soon to compare.
+        assert_eq!(read(&stat(&[(100, 100), (0, 200), (0, 200)]), 102), None);
+        // CPU 0 is half busy, CPU 1 idle; CPU 2 is not a job CPU.
+        let idle = |cpus, since| Some(CpuIdle { cpus, since });
+        let at_105 = stat(&[(250, 250), (0, 500), (0, 500)]);
+        assert_eq!(read(&at_105, 105), idle(1.5, 100));
+        // A reading soon after still compares with the one from 100.
+        let at_106 = stat(&[(350, 250), (100, 500), (0, 600)]);
+        assert_eq!(read(&at_106, 106), idle(250.0 / 600.0 + 500.0 / 600.0, 100));
+        // Later the older reading is given up.
+        let at_110 = stat(&[(750, 250), (500, 500), (0, 1000)]);
+        assert_eq!(read(&at_110, 110), idle(0.0, 105));
+    }
+
+    #[test]
+    fn idle_cpus_are_unknown_after_a_gap_a_clock_step_or_a_bad_reading() {
+        let first = stat(&[(0, 0), (0, 0)]);
+        let later = stat(&[(0, 900), (0, 900)]);
+        let second = |now, text: Option<&str>, cpus: &[u32]| {
+            let mut meter = IdleMeter::default();
+            meter.read(Some(&first), &[0, 1], 100);
+            meter.read(text, cpus, now)
+        };
+        assert!(second(100 + IDLE_MAX, Some(&later), &[0, 1]).is_some());
+        assert_eq!(second(101 + IDLE_MAX, Some(&later), &[0, 1]), None);
+        assert_eq!(second(90, Some(&later), &[0, 1]), None);
+        assert_eq!(second(110, None, &[0, 1]), None);
+        assert_eq!(second(110, Some("cpu0 1 2\n"), &[0, 1]), None);
+        assert_eq!(second(110, Some(&later), &[0, 1, 2]), None);
+        // Counters that did not move or went back.
+        assert_eq!(second(110, Some(&first), &[0, 1]), None);
+    }
+
+    #[test]
+    fn cpu_pressure_refuses_only_without_idle_cpus() {
+        let c = config();
+        let label = "self-4vcpu-ubuntu-2404";
+        let size = c.size(label).unwrap();
+        let mut s = calm();
+        s.cpu_some_avg10 = Some(95.0);
+        let refused = Err(Refusal::Pressure("cpu"));
+        let ask = |s: &Sample, refs: &[&Runner]| {
+            admit(&c, refs, s, size, "acme/app", "main", false, NONE, 1000).map(|_| ())
+        };
+        assert_eq!(ask(&s, &[]), refused);
+        let mut idle = |cpus| {
+            s.cpu_idle = Some(CpuIdle { cpus, since: 990 });
+            s.clone()
+        };
+        assert_eq!(ask(&idle(3.9), &[]), refused);
+        assert_eq!(ask(&idle(4.0), &[]), Ok(()));
+        // The measurement does not show yet what a unit started since then will use.
+        let old = runner(label, Kind::Cli, vec![0, 1, 2, 3], 989);
+        let new = runner(label, Kind::Cli, vec![4, 5, 6, 7], 990);
+        assert_eq!(ask(&idle(4.0), &[&old]), Ok(()));
+        assert_eq!(ask(&idle(7.9), &[&old, &new]), refused);
+        assert_eq!(ask(&idle(8.0), &[&old, &new]), Ok(()));
+        // The other limits still apply.
+        let mut s = idle(32.0);
+        s.io_full_avg10 = Some(90.0);
+        assert_eq!(ask(&s, &[]), Err(Refusal::Pressure("io")));
+        s.io_full_avg10 = Some(0.0);
+        s.mem_available_gib = Some(12.5);
+        assert_eq!(ask(&s, &[]), Err(Refusal::Floor));
     }
 
     #[test]

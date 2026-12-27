@@ -111,6 +111,13 @@ Compare `max_events` and `stall_total_us` (cumulative microseconds with at least
 between records to see whether the unit keeps hitting its limit. Each record includes `unit`, `repo`,
 `limit_bytes`, the assigned `job_id` (null until GitHub identifies it) and the original `launch_job_id`.
 
+**CPU pressure.** The kernel leaves idle CPUs out of the host's `some avg10`, so one job with more threads
+than its pinned CPUs or its quota raises it to nearly 100% while the other CPUs are idle. At or above
+`pressure.cpuSomeAvg10Max` a job starts only if the job CPUs (`cpus`) had its vCPUs idle, measured from
+`/proc/stat` over the last 5 to 30 seconds. The vCPUs of all jobs started since the beginning of that
+measurement are subtracted first. Without a measurement, no job starts. The `waiting` log line has both values
+(`cpu`, `idle_cpus`).
+
 **IO pressure.** `avg10` stays above its ceiling for a while after a burst has ended. While it is at or
 above `pressure.ioFullAvg10Max` and rises or stays level, no job starts. Once it has been falling for four
 seconds, one job starts every four seconds, until it rises again (nothing starts) or drops below the
@@ -332,7 +339,7 @@ to see the dispatcher configuration a host renders.
 | `memory.warmupSec` | `180` | Seconds a new dedicated or agent unit counts as its full expected growth. |
 | `memory.highMarginGiB` | `4` | The slice's `MemoryHigh` is the budget minus this. |
 | `io.weight` | `50` | `IOWeight` of the slice that holds all jobs; other slices have 100. Needs `bfq` or iocost on the disk (see [Design](#design)). |
-| `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) ceilings. Unit-local memory stalls with room on the host and falling IO pressure have exceptions described in Design. |
+| `pressure.{cpuSomeAvg10Max,memoryFullAvg10Max,ioFullAvg10Max}` | `50`, `1`, `5` | Host PSI `avg10` (%) ceilings. Idle CPUs, unit-local memory stalls with room on the host and falling IO pressure have exceptions described in Design. |
 | `jitParallelism` | `4` | Bounds the JIT requests per scheduling round (four times this value). |
 | `headWaitSec` | `60` | Seconds after which a waiting job goes before newer ones and, if it lacks room, keeps smaller jobs from taking it (for 2 of every 3 minutes). |
 | `metrics.repos` | `[]` | Repositories whose 2-vCPU jobs see five-minute admission metrics read-only at `/run/gh-runner-metrics/2vcpu.json`. |
