@@ -629,6 +629,25 @@ mod tests {
     }
 
     #[test]
+    fn a_round_under_cpu_pressure_starts_no_more_than_the_idle_cpus() {
+        let mut s = State::default();
+        for job in 1..=5 {
+            queue(&mut s, job, "self-2vcpu-ubuntu-2404", 0);
+        }
+        let mut sample = calm(50.0);
+        sample.cpu_some_avg10 = Some(95.0);
+        sample.cpu_idle = Some(crate::pool::CpuIdle {
+            cpus: 7.0,
+            since: 90,
+        });
+        let out = run(&s, &sample, &mut None, 100);
+        assert_eq!(out.picks.len(), 3);
+        assert_eq!(out.refused.len(), 1);
+        assert_eq!(out.refused[0].1, Refusal::Pressure("cpu"));
+        assert_eq!(out.reasons.len(), 2);
+    }
+
+    #[test]
     fn a_paced_round_starts_its_share_and_reports_io_for_the_rest() {
         let mut s = State::default();
         for job in 1..=3 {

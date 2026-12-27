@@ -230,7 +230,7 @@ in
       cpuSomeAvg10Max = mkOption {
         type = num;
         default = 50;
-        description = "Host CPU PSI `some avg10` (%) at or above which no job starts.";
+        description = "Host CPU PSI `some avg10` (%) at or above which a job starts only if its vCPUs were idle lately.";
       };
       memoryFullAvg10Max = mkOption {
         type = num;
