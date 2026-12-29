@@ -1,0 +1,182 @@
+# Same workloads as CelestoAI/ci-benchmarks, on this runner and on GitHub-hosted. See bench/README.md.
+name: Benchmark
+on:
+  push:
+    branches: ["bench/**"]
+    paths: [.github/workflows/bench.yml]
+permissions:
+  contents: read
+concurrency:
+  group: bench
+  cancel-in-progress: false
+jobs:
+  nix:
+    name: nix ${{ matrix.suite }} ${{ matrix.iteration }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # one host: parallel iterations would slow each other down
+      matrix: &matrix
+        iteration: [0]
+        suite: [rust, node, docker, cache]
+    runs-on: hikae-4vcpu-ubuntu-2404
+    timeout-minutes: 60
+    env: &env
+      SUITE: ${{ matrix.suite }}
+      CI: "true"
+      CARGO_TERM_COLOR: never
+      RUST_FEATURES: rodio-backend,media-control,image,notify,fzf
+      OPENCODE_DISABLE_SHARE: "true"
+      TURBO_TELEMETRY_DISABLED: "1"
+      DOCKER_BUILD_SUMMARY: "false"
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+    steps: &steps
+      - name: environment
+        run: &environment |
+          r() { cat "$1" 2>/dev/null | tr '\n' ' ' || true; }
+          jq -nc --arg cpu "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)" --arg nproc "$(nproc)" \
+            --arg memMax "$(r /sys/fs/cgroup/memory.max)" --arg memTotal "$(grep MemTotal /proc/meminfo)" \
+            --arg kernel "$(uname -r)" --arg virt "$(systemd-detect-virt || true)" --arg seccomp "$(grep Seccomp: /proc/self/status)" \
+            --arg kvm "$(ls /dev/kvm 2>/dev/null || true)" --arg load "$(r /proc/loadavg)" --arg psiCpu "$(r /proc/pressure/cpu)" \
+            --arg psiIo "$(r /proc/pressure/io)" --arg psiMem "$(r /proc/pressure/memory)" --arg at "$(date -u +%FT%TZ)" \
+            '$ARGS.named' | sed 's/^/BENCH_ENV /'
+      # Cold: caches that survive the job on this runner are replaced by empty folders.
+      - name: empty caches
+        if: ${{ !endsWith(matrix.suite, '-warm') }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/bun-cache" "$RUNNER_TEMP/npm-cache"
+          { echo "CARGO_HOME=$RUNNER_TEMP/cargo"; echo "BUN_INSTALL_CACHE_DIR=$RUNNER_TEMP/bun-cache"; echo "npm_config_cache=$RUNNER_TEMP/npm-cache"; } >> "$GITHUB_ENV"
+
+      - name: "phase: checkout"
+        if: startsWith(matrix.suite, 'rust')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aome510/spotify-player
+          ref: 7dc9d17a7bf5671eb6129fdf9127729f659637fc
+          path: work
+          persist-credentials: false
+      - name: "phase: system packages"
+        if: startsWith(matrix.suite, 'rust')
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libssl-dev \
+            libasound2-dev libdbus-1-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: "phase: toolchain"
+        if: startsWith(matrix.suite, 'rust')
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.98.1
+          components: clippy, rustfmt
+      - name: "phase: cargo fmt"
+        if: startsWith(matrix.suite, 'rust')
+        working-directory: work
+        run: cargo fmt --all -- --check
+      - name: "phase: cargo test"
+        if: startsWith(matrix.suite, 'rust')
+        working-directory: work
+        run: cargo test --no-default-features --features "$RUST_FEATURES"
+      - name: "phase: cargo clippy"
+        if: startsWith(matrix.suite, 'rust')
+        working-directory: work
+        run: cargo clippy --no-default-features --features "$RUST_FEATURES" -- -D warnings
+      - name: "phase: cargo clippy (no features)"
+        if: startsWith(matrix.suite, 'rust')
+        working-directory: work
+        run: cargo clippy --no-default-features -- -D warnings
+
+      - name: "phase: bun"
+        if: startsWith(matrix.suite, 'node')
+        run: |
+          mkdir -p "$RUNNER_TEMP/bun/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64-baseline.zip
+          unzip -q -j "$RUNNER_TEMP/bun.zip" bun-linux-x64-baseline/bun -d "$RUNNER_TEMP/bun/bin"
+          echo "BUN_INSTALL=$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun/bin" >> "$GITHUB_PATH"
+      - name: node-gyp
+        if: startsWith(matrix.suite, 'node')
+        run: |
+          npm install -g --prefix "$RUNNER_TEMP/npm-global" node-gyp@12.4.0 >/dev/null
+          echo "$RUNNER_TEMP/npm-global/bin" >> "$GITHUB_PATH"
+      - name: "phase: clone"
+        if: startsWith(matrix.suite, 'node')
+        run: |
+          mkdir work && cd work && git init -q
+          git remote add origin https://github.com/anomalyco/opencode.git
+          git fetch -q --depth=1 origin 08fb47373509ba64b13441061314eeacf4264f51
+          git checkout -q --detach FETCH_HEAD
+      - name: "phase: bun install"
+        if: startsWith(matrix.suite, 'node')
+        working-directory: work
+        run: bun install
+      - name: "phase: typecheck"
+        if: startsWith(matrix.suite, 'node')
+        working-directory: work
+        run: bun turbo typecheck --concurrency=4 '--cache=local:,remote:'
+
+      - name: free disk space
+        if: matrix.suite == 'docker' && runner.environment == 'github-hosted'
+        run: sudo rm -rf /opt/hostedtoolcache /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - name: "phase: fetch source"
+        if: matrix.suite == 'docker'
+        run: |
+          mkdir posthog && cd posthog && git init -q
+          git remote add origin https://github.com/PostHog/posthog.git
+          git fetch -q --depth=1 --no-tags origin ba81ecf8f5bccbaee4ec5a1613780e0acfd7585b
+          git checkout -q --detach FETCH_HEAD
+      - name: "phase: buildx setup"
+        if: matrix.suite == 'docker'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: "phase: docker build"
+        if: matrix.suite == 'docker'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: posthog
+          outputs: type=cacheonly
+          provenance: false
+          sbom: false
+
+      - name: generate 4 GiB file
+        if: matrix.suite == 'cache'
+        run: head -c 4G /dev/urandom > cache-file
+      - name: "phase: cache save"
+        if: matrix.suite == 'cache'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cache-file
+          key: bench-${{ runner.environment }}-${{ matrix.iteration }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: remove file
+        if: matrix.suite == 'cache'
+        run: rm cache-file
+      - name: "phase: cache restore"
+        if: matrix.suite == 'cache'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cache-file
+          key: bench-${{ runner.environment }}-${{ matrix.iteration }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: verify
+        if: matrix.suite == 'cache'
+        run: test "$(stat -c %s cache-file)" -eq 4294967296
+
+      - name: hardware
+        if: matrix.suite == 'hardware'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sysbench fio p7zip-full postgresql-client unzip >/dev/null
+          git init -q harness && git -C harness fetch -q --depth=1 https://github.com/CelestoAI/ci-benchmarks 16ed027b4ee501e7c5cd831edbba7e2f40e25314
+          git -C harness checkout -q FETCH_HEAD
+          for g in cpu memory disk network docker postgres; do node harness/scripts/hardware-bench.mjs "$g" "$RUNNER_TEMP/m.json" || true; done
+          jq -c . "$RUNNER_TEMP/m.json" | sed 's/^/BENCH_HW /'
+      - name: environment after
+        if: always()
+        run: *environment
+
+  hosted:
+    name: hosted ${{ matrix.suite }} ${{ matrix.iteration }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: *matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: *env
+    steps: *steps
