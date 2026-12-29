@@ -1,0 +1,70 @@
+##### nix 4 jobs
+{"job":"nix probe 3","kind":"host","at":"2026-12-29T09:56:51.020Z","mine":[0,1,2,3],"siblings":{"0":[16],"1":[17],"2":[18],"3":[19]},"online":"0-31","boost":"0","driver":"amd-pstate-epp","governor":"powersave","epp":"balance_performance","maxKhz":"2500000","scalingMaxKhz":"2500000","tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/mapper/cryptroot btrfs 975695872 433357856 535913280  45% /w/886740df\n/dev/mapper/cryptroot btrfs 975695872 433357856 535913280  45% /tmp\n/dev/mapper/cryptroot btrfs 975695872 433357856 535913280  45% /var/lib/docker\n"}
+{"job":"nix probe 4","kind":"host","at":"2026-12-29T10:06:21.564Z","mine":[24,25,26,27],"siblings":{"24":[8],"25":[9],"26":[10],"27":[11]},"online":"0-31","boost":"0","driver":"amd-pstate-epp","governor":"powersave","epp":"balance_performance","maxKhz":"2500000","scalingMaxKhz":"2500000","tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/mapper/cryptroot btrfs 975695872 440978428 528711844  46% /w/9d6fd1a4\n/dev/mapper/cryptroot btrfs 975695872 440978428 528711844  46% /tmp\n/dev/mapper/cryptroot btrfs 975695872 440978428 528711844  46% /var/lib/docker\n"}
+{"job":"nix probe 1","kind":"host","at":"2026-12-29T09:41:55.702Z","mine":[0,1,2,3],"siblings":{"0":[16],"1":[17],"2":[18],"3":[19]},"online":"0-31","boost":"0","driver":"amd-pstate-epp","governor":"powersave","epp":"balance_performance","maxKhz":"2500000","scalingMaxKhz":"2500000","tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/mapper/cryptroot btrfs 975695872 442014136 527805736  46% /w/36bb64fc\n/dev/mapper/cryptroot btrfs 975695872 442014132 527805740  46% /tmp\n/dev/mapper/cryptroot btrfs 975695872 442014132 527805740  46% /var/lib/docker\n"}
+{"job":"nix probe 2","kind":"host","at":"2026-12-29T09:49:49.425Z","mine":[22,23,24,25],"siblings":{"22":[6],"23":[7],"24":[8],"25":[9]},"online":"0-31","boost":"0","driver":"amd-pstate-epp","governor":"powersave","epp":"balance_performance","maxKhz":"2500000","scalingMaxKhz":"2500000","tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/mapper/cryptroot btrfs 975695872 441513980 528175556  46% /w/9190d4fb\n/dev/mapper/cryptroot btrfs 975695872 441513980 528175556  46% /tmp\n/dev/mapper/cryptroot btrfs 975695872 441513980 528175556  46% /var/lib/docker\n"}
+single all 96 eps 3070.62 2628.21 3110.44 mhz 2504.261 sib 0.13114754098360656
+single sibling<20% 59 eps 3085 2963.92 3110.44 mhz 2506.897 sib 0.076158940397351
+single sibling>60% 2 eps 2990.06 2875.9 2990.06 mhz 2500.784 sib 0.6907894736842105
+4 threads eps 10398,10698,10275,12070,12200,11627,10772,10139,9649,12179,12104,12100 host busy 0.6370803818909763
+net cloudflare-edge x1 93.9,85.2,75.7,80.6 connect ms 15 first byte 75
+net cloudflare-edge x8 97.8,81.5,94.3,101.0 connect ms 16 first byte 98
+net kernel-cdn x1 93.9,87.6,15.0,101.7 connect ms 17 first byte 48
+net kernel-cdn x8 91.7,83.7,77.4,100.2 connect ms 6 first byte 53
+net github-release x1 24.8,55.3,38.5,52.5 connect ms 10 first byte 265
+net github-release x8 70.9,89.3,71.5,94.1 connect ms 18 first byte 198
+net crates-io x1 23.6,10.6,15.0,22.9 connect ms 72 first byte 108
+net crates-io x8 46.8,60.6,52.0,74.1 connect ms 6 first byte 46
+net npm x1 33.9,43.0,35.2,32.6 connect ms 5 first byte 53
+net npm x8 33.4,63.0,73.4,73.4 connect ms 6 first byte 50
+tcp of  segments
+tcp of  segments
+tcp of  segments
+tcp of  segments
+nix probe 3 fetch st 0 seconds=10.01 cpuSeconds=7.08 ownShare=0.18 othersShare=0.40 idleShare=0.43 siblingBusy=0.58 hostBusy=0.35 mhz=2501.79 ioFullShare=0.12 
+nix probe 3 compile st 0 seconds=120.36 cpuSeconds=362.77 ownShare=0.75 othersShare=0.17 idleShare=0.08 siblingBusy=0.17 hostBusy=0.37 mhz=2500.67 ioFullShare=0.02 
+nix probe 3 compile-tmpfs st 0 seconds=126.57 cpuSeconds=376.38 ownShare=0.74 othersShare=0.24 idleShare=0.02 siblingBusy=0.34 hostBusy=0.52 mhz=2500.09 ioFullShare=0.01 
+nix probe 4 fetch st 0 seconds=16.11 cpuSeconds=6.44 ownShare=0.10 othersShare=0.12 idleShare=0.78 siblingBusy=0.26 hostBusy=0.35 mhz=2370.87 ioFullShare=0.05 
+nix probe 4 compile st 0 seconds=129.99 cpuSeconds=394.47 ownShare=0.76 othersShare=0.04 idleShare=0.20 siblingBusy=0.41 hostBusy=0.47 mhz=2465.62 ioFullShare=0.09 
+nix probe 4 compile-tmpfs st 0 seconds=135.95 cpuSeconds=457.38 ownShare=0.84 othersShare=0.08 idleShare=0.08 siblingBusy=0.68 hostBusy=0.64 mhz=2514.11 ioFullShare=0.04 
+nix probe 1 fetch st 0 seconds=8.01 cpuSeconds=6.70 ownShare=0.21 othersShare=0.32 idleShare=0.47 siblingBusy=0.54 hostBusy=0.52 mhz=2500.90 ioFullShare=0.02 
+nix probe 1 compile st 0 seconds=134.39 cpuSeconds=404.99 ownShare=0.75 othersShare=0.11 idleShare=0.14 siblingBusy=0.31 hostBusy=0.47 mhz=2498.39 ioFullShare=0.07 
+nix probe 1 compile-tmpfs st 0 seconds=156.58 cpuSeconds=454.50 ownShare=0.73 othersShare=0.20 idleShare=0.08 siblingBusy=0.56 hostBusy=0.56 mhz=2502.73 ioFullShare=0.02 
+nix probe 2 fetch st 0 seconds=10.02 cpuSeconds=7.63 ownShare=0.19 othersShare=0.17 idleShare=0.64 siblingBusy=1.00 hostBusy=0.64 mhz=2506.80 ioFullShare=0.02 
+nix probe 2 compile st 0 seconds=142.43 cpuSeconds=442.95 ownShare=0.78 othersShare=0.07 idleShare=0.15 siblingBusy=0.54 hostBusy=0.60 mhz=2494.18 ioFullShare=0.04 
+nix probe 2 compile-tmpfs st 0 seconds=110.27 cpuSeconds=360.89 ownShare=0.82 othersShare=0.03 idleShare=0.15 siblingBusy=0.10 hostBusy=0.37 mhz=2475.42 ioFullShare=0.02 
+##### hosted 4 jobs
+{"job":"hosted probe 4","kind":"host","at":"2026-12-29T09:41:43.851Z","mine":[0,1,2,3],"siblings":{"0":[1],"1":[0],"2":[3],"3":[2]},"online":"0-3","boost":null,"driver":null,"governor":null,"epp":null,"maxKhz":null,"scalingMaxKhz":null,"tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/root      ext4 151263856 62827352  88420120  42% /\n/dev/root      ext4 151263856 62827352  88420120  42% /\n/dev/root      ext4 151263856 62827352  88420120  42% /\n"}
+{"job":"hosted probe 3","kind":"host","at":"2026-12-29T09:43:18.827Z","mine":[0,1,2,3],"siblings":{"0":[1],"1":[0],"2":[3],"3":[2]},"online":"0-3","boost":null,"driver":null,"governor":null,"epp":null,"maxKhz":null,"scalingMaxKhz":null,"tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/root      ext4 151263856 62826416  88421056  42% /\n/dev/root      ext4 151263856 62826416  88421056  42% /\n/dev/root      ext4 151263856 62826416  88421056  42% /\n"}
+{"job":"hosted probe 2","kind":"host","at":"2026-12-29T09:42:01.569Z","mine":[0,1,2,3],"siblings":{"0":[2],"1":[3],"2":[0],"3":[1]},"online":"0-3","boost":null,"driver":null,"governor":null,"epp":null,"maxKhz":null,"scalingMaxKhz":null,"tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/mapper/cow-root ext4 151263856 59341828  91905644  40% /\n/dev/mapper/cow-root ext4 151263856 59341828  91905644  40% /\n/dev/mapper/cow-root ext4 151263856 59341828  91905644  40% /\n"}
+{"job":"hosted probe 1","kind":"host","at":"2026-12-29T09:41:31.859Z","mine":[0,1,2,3],"siblings":{"0":[1],"1":[0],"2":[3],"3":[2]},"online":"0-3","boost":null,"driver":null,"governor":null,"epp":null,"maxKhz":null,"scalingMaxKhz":null,"tcp":"cubic","rmem":"4096\t131072\t33554432","mounts":"/dev/root      ext4 151263856 62827404  88420068  42% /\n/dev/root      ext4 151263856 62827404  88420068  42% /\n/dev/root      ext4 151263856 62827404  88420068  42% /\n"}
+single all 96 eps 4514.25 3283.41 5565.4 mhz NaN sib 0.0033333333333333335
+single sibling<20% 96 eps 4514.25 3283.41 5565.4 mhz NaN sib 0.0033333333333333335
+single sibling>60% 0 eps NaN Infinity -Infinity mhz NaN sib NaN
+4 threads eps 9545,9545,9546,8218,8216,8220,6929,6945,6948,11574,11617,11517 host busy 0.998003992015968
+net cloudflare-edge x1 63.9,186.7,214.6,271.6 connect ms 31 first byte 112
+net cloudflare-edge x8 536.1,379.9,404.9,1694.2 connect ms 8 first byte 93
+net kernel-cdn x1 180.8,155.6,202.6,258.9 connect ms 38 first byte 68
+net kernel-cdn x8 1367.7,1002.1,594.2,1498.7 connect ms 13 first byte 71
+net github-release x1 217.7,63.1,125.5,87.3 connect ms 61 first byte 263
+net github-release x8 892.0,487.6,636.5,487.4 connect ms 52 first byte 146
+net crates-io x1 18.1,11.0,50.2,11.7 connect ms 70 first byte 111
+net crates-io x8 164.0,83.7,202.4,115.7 connect ms 16 first byte 60
+net npm x1 43.7,20.4,62.7,47.4 connect ms 14 first byte 46
+net npm x8 241.7,128.3,299.5,276.7 connect ms 9 first byte 55
+tcp of  segments
+tcp of  segments
+tcp of  segments
+tcp of  segments
+hosted probe 4 fetch st 0 seconds=8.01 cpuSeconds=5.35 ownShare=0.17 othersShare=0.01 idleShare=0.82 hostBusy=0.18 ioFullShare=0.13 
+hosted probe 4 compile st 0 seconds=108.36 cpuSeconds=389.44 ownShare=0.90 othersShare=0.01 idleShare=0.09 hostBusy=0.91 ioFullShare=0.01 
+hosted probe 4 compile-tmpfs st 0 seconds=108.38 cpuSeconds=390.57 ownShare=0.90 othersShare=0.01 idleShare=0.09 hostBusy=0.91 ioFullShare=0.00 
+hosted probe 3 fetch st 0 seconds=8.01 cpuSeconds=6.71 ownShare=0.21 othersShare=0.01 idleShare=0.78 hostBusy=0.22 ioFullShare=0.01 
+hosted probe 3 compile st 0 seconds=136.49 cpuSeconds=491.72 ownShare=0.90 othersShare=0.01 idleShare=0.09 hostBusy=0.91 ioFullShare=0.00 
+hosted probe 3 compile-tmpfs st 0 seconds=134.52 cpuSeconds=492.05 ownShare=0.91 othersShare=0.01 idleShare=0.08 hostBusy=0.92 ioFullShare=0.00 
+hosted probe 2 fetch st 0 seconds=4.01 cpuSeconds=3.74 ownShare=0.23 othersShare=0.02 idleShare=0.74 hostBusy=0.26 ioFullShare=0.00 
+hosted probe 2 compile st 0 seconds=102.32 cpuSeconds=351.02 ownShare=0.86 othersShare=0.01 idleShare=0.13 hostBusy=0.87 ioFullShare=0.02 
+hosted probe 2 compile-tmpfs st 0 seconds=100.32 cpuSeconds=356.72 ownShare=0.89 othersShare=0.00 idleShare=0.11 hostBusy=0.89 ioFullShare=0.00 
+hosted probe 1 fetch st 0 seconds=6.01 cpuSeconds=4.66 ownShare=0.19 othersShare=0.01 idleShare=0.79 hostBusy=0.21 ioFullShare=0.08 
+hosted probe 1 compile st 0 seconds=88.29 cpuSeconds=309.17 ownShare=0.88 othersShare=0.01 idleShare=0.11 hostBusy=0.89 ioFullShare=0.01 
+hosted probe 1 compile-tmpfs st 0 seconds=90.30 cpuSeconds=319.72 ownShare=0.89 othersShare=0.01 idleShare=0.11 hostBusy=0.89 ioFullShare=0.00 
