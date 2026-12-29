@@ -11,16 +11,20 @@ concurrency:
   cancel-in-progress: false
 jobs:
   nix:
-    name: nix ${{ matrix.suite }} ${{ matrix.iteration }}
+    name: ${{ matrix.runner }} ${{ matrix.suite }} ${{ matrix.iteration }}
     strategy:
       fail-fast: false
       max-parallel: 1 # one host: parallel iterations would slow each other down
       matrix:
         iteration: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        suite: [rust, node, docker, cache-512m]
-    runs-on: hikae-4vcpu-ubuntu-2404
+        runner: [nix, nix16]
+        suite: [node, docker]
+        exclude:
+          - { runner: nix, suite: node }
+    runs-on: ${{ matrix.runner == 'nix16' && 'hikae-8vcpu-ubuntu-2404' || 'hikae-4vcpu-ubuntu-2404' }}
     timeout-minutes: 60
     env: &env
+      LIMIT_CPUS: ${{ matrix.runner == 'nix16' && '4' || '' }}
       SUITE: ${{ matrix.suite }}
       CI: "true"
       CARGO_TERM_COLOR: never
@@ -42,6 +46,18 @@ jobs:
             --arg kvm "$(ls /dev/kvm 2>/dev/null || true)" --arg load "$(r /proc/loadavg)" --arg psiCpu "$(r /proc/pressure/cpu)" \
             --arg psiIo "$(r /proc/pressure/io)" --arg psiMem "$(r /proc/pressure/memory)" --arg at "$(date -u +%FT%TZ)" \
             '$ARGS.named' | sed 's/^/BENCH_ENV /'
+      # nix16 jobs hold an 8-vCPU slot for its 16 GiB, and keep every process on 4 of its CPUs.
+      - name: limit to 4 CPUs
+        if: runner.environment == 'self-hosted' && env.LIMIT_CPUS == '4'
+        run: |
+          cpus=$(taskset -cp $$ | sed 's/.*: //' | tr , '\n' | awk -F- '{ for (i = $1; i <= ($2 == "" ? $1 : $2); i++) print i }' | head -4 | paste -sd,)
+          for p in $(ps -eo pid=); do sudo taskset -acp "$cpus" "$p" >/dev/null 2>&1 || true; done
+          echo "BENCH_PROBE cpus $cpus; siblings $(cat /sys/devices/system/cpu/cpu${cpus%%,*}/topology/thread_siblings_list)"
+      - name: check CPUs
+        if: runner.environment == 'self-hosted' && env.LIMIT_CPUS == '4'
+        run: |
+          test "$(nproc)" = 4
+          echo "BENCH_PROBE nproc in a container: $(docker run --rm alpine:3.20 nproc)"
       # Cold: caches that survive the job on this runner are replaced by empty folders.
       - name: empty caches
         if: ${{ !endsWith(matrix.suite, '-warm') }}
@@ -138,11 +154,11 @@ jobs:
       - name: no Docker Hub mirror
         if: matrix.suite == 'docker' && runner.environment == 'self-hosted'
         run: |
-          jq 'del(."registry-mirrors")' /etc/docker/daemon.json > "$RUNNER_TEMP/daemon.json"
+          jq '."registry-mirrors" = []' /etc/docker/daemon.json > "$RUNNER_TEMP/daemon.json"
           sudo cp "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
           sudo kill -HUP "$(pidof dockerd)"
           sleep 2
-          test "$(docker info -f '{{len .RegistryConfig.Mirrors}}')" = 0
+          docker info -f '{{json .RegistryConfig.Mirrors}}' | tee /dev/stderr | grep -qxE 'null|\[\]'
       - name: "phase: docker build"
         if: matrix.suite == 'docker'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -199,34 +215,3 @@ jobs:
         if: always()
         run: *environment
 
-  nix-extra:
-    name: nix ${{ matrix.suite }} ${{ matrix.iteration }}
-    needs: nix
-    if: "!cancelled()"
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        iteration: [1, 2, 3]
-        suite: [docker-probe, rust-warm, node-warm, hardware, cache]
-    runs-on: hikae-4vcpu-ubuntu-2404
-    timeout-minutes: 60
-    env: *env
-    steps: *steps
-
-  hosted:
-    name: hosted ${{ matrix.suite }} ${{ matrix.iteration }}
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        iteration: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        suite: [rust, node, docker, cache-512m, cache]
-        include:
-          - { iteration: 1, suite: hardware }
-          - { iteration: 2, suite: hardware }
-          - { iteration: 3, suite: hardware }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env: *env
-    steps: *steps
