@@ -19,16 +19,14 @@ let
       }
     )
   );
-  # The base rootfs is rebuilt only when what goes into it changes (the build
-  # scripts, the in-job files, the tool versions). Nix computes the digest.
-  baseInputs = builtins.hashString "sha256" (
-    builtins.toJSON {
-      scripts = pkg.baseSources;
-      inherit (cfg.base) nodeVersion goVersion extraSetup;
-      gui = cfg.gui.enable;
-      mirror = "${net.serviceAddress}:${toString cfg.mirror.port}";
-    }
-  );
+  mkRoot =
+    gui:
+    import ./job-root.nix {
+      inherit lib pkgs gui;
+      inherit (pkg) jobFiles;
+      cargoBin = "${cfg.stateDir}/cache/cargo/bin";
+      inherit (cfg.job) extraPackages extraLibraries;
+    };
   tools = with pkgs; [
     bash
     coreutils
@@ -43,13 +41,6 @@ let
     systemd
     pkg
   ];
-  # A base build runs beside jobs and must not slow them down.
-  quiet = {
-    Nice = 15;
-    CPUWeight = 10;
-    IOWeight = 10;
-    IOSchedulingClass = "idle";
-  };
   num = types.either types.int types.float;
   # Jobs put /nix/var/nix/profiles/default/bin first on PATH; install-nix actions then find Nix and skip.
   jobNix = pkgs.buildEnv {
@@ -85,7 +76,7 @@ in
     labelOs = mkOption {
       type = types.str;
       default = "ubuntu-2404";
-      description = "OS part of the labels. The base rootfs is Ubuntu 24.04.";
+      description = "OS part of the labels. A name that workflows and the broker know; jobs run a NixOS userland.";
     };
 
     sizes = mkOption {
@@ -338,7 +329,7 @@ in
     stateDir = mkOption {
       type = types.path;
       default = "/var/lib/gh-runner";
-      description = "Base rootfs, slots, work folders and the shared cache.";
+      description = "Slots, work folders and the shared cache.";
     };
 
     network = {
@@ -369,25 +360,17 @@ in
       };
     };
 
-    base = {
-      nodeVersion = mkOption {
-        type = types.str;
-        default = "22";
+    job = {
+      extraPackages = mkOption {
+        type = types.listOf types.package;
+        default = [ ];
+        example = lib.literalExpression "[ pkgs.opentofu ]";
+        description = "Packages whose commands jobs find in /usr/bin, in addition to nix/job-root.nix.";
       };
-      goVersion = mkOption {
-        type = types.str;
-        default = "1.25.4";
-      };
-      extraSetup = mkOption {
-        type = types.lines;
-        default = "";
-        example = "npm install -g --ignore-scripts some-tool@1.2.3";
-        description = "Shell commands run as root in the new base rootfs. Changing them rebuilds the base.";
-      };
-      rebuildCalendar = mkOption {
-        type = types.str;
-        default = "Sun 04:00";
-        description = "When the base rootfs is rebuilt to pick up Ubuntu updates.";
+      extraLibraries = mkOption {
+        type = types.listOf types.package;
+        default = [ ];
+        description = "Libraries that unpatched binaries find through nix-ld, in addition to nix/job-root.nix.";
       };
     };
 
@@ -441,10 +424,14 @@ in
     };
 
     environment.etc = {
-      "ephemeral-runner/runner.conf".text = erlib.runnerConf cfg;
+      "ephemeral-runner/runner.conf".text = erlib.runnerConf {
+        inherit cfg;
+        jobRoot = mkRoot false;
+        jobRootGui = mkRoot true;
+        sudo = "${pkgs.sudo}/bin/sudo";
+      };
       "ephemeral-runner/cache.env".text = erlib.toEnvFile (erlib.cacheEnv cfg);
       "ephemeral-runner/config.json".source = configFile;
-      "ephemeral-runner/base-extra.sh".text = cfg.base.extraSetup;
       "ephemeral-runner/resolv.conf".text =
         lib.concatMapStrings (ns: "nameserver ${ns}\n") cfg.network.nameservers + "options edns0 trust-ad\n";
     };
@@ -458,6 +445,11 @@ in
       "d /w 0755 root root -"
       "d /run/gh-runner 0700 root root -"
       "d /run/gh-runner-metrics 0755 root root -"
+      # Mount point of the private tmpfs in runner/slot.sh; nspawn creates it only once it has run.
+      "d /run/systemd/nspawn 0755 root root -"
+      # Left by versions that built an Ubuntu image. Only at boot, when no job uses one.
+      "R! ${cfg.stateDir}/base-cli*"
+      "R! ${cfg.stateDir}/base-gui*"
     ]
     ++ lib.optional cfg.jobNixProfile ''L+ /nix/var/nix/profiles/default - - - - ${jobNix}'';
 
@@ -524,11 +516,6 @@ in
         # Work folders live at the short path /w/<id> (Unix sockets are limited to 107 bytes).
         script = ''
           mountpoint -q /w || mount --bind ${cfg.stateDir}/work /w
-          # `container:` jobs mount the runner's externals from the same path on the host.
-          if [ -e ${cfg.stateDir}/base-cli ] && ! mountpoint -q /opt/actions-runner; then
-            mkdir -p /opt/actions-runner
-            mount --bind -o ro "$(readlink -f ${cfg.stateDir}/base-cli)/opt/actions-runner" /opt/actions-runner
-          fi
           systemctl list-units "${cfg.unitPrefix}-*" --no-legend | grep -q . && exit 0
           for d in ${cfg.stateDir}/slots/*; do
             [ -d "$d" ] || continue
@@ -537,41 +524,6 @@ in
           done
           rm -rf ${cfg.stateDir}/work/*
         '';
-      };
-
-      gh-runner-base = {
-        description = "Build the runner base rootfs when its inputs change";
-        after = [ "network-online.target" ];
-        wants = [ "network-online.target" ];
-        # Started by its timer: a build takes long, and neither a deployment nor the jobs that can use
-        # the current base wait for it. Stopping it halfway would only waste the work.
-        restartIfChanged = false;
-        stopIfChanged = false;
-        path = tools;
-        environment = {
-          GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
-          BASE_INPUTS = baseInputs;
-        };
-        serviceConfig = quiet // {
-          Type = "oneshot";
-          ExecStart = "${pkg}/bin/gh-runner-build-base";
-          TimeoutStartSec = "2h";
-        };
-      };
-
-      gh-runner-base-rebuild = {
-        description = "Rebuild the runner base rootfs";
-        restartIfChanged = false;
-        path = tools;
-        environment = {
-          GH_RUNNER_CONF = "/etc/ephemeral-runner/runner.conf";
-          BASE_INPUTS = baseInputs;
-        };
-        serviceConfig = quiet // {
-          Type = "oneshot";
-          ExecStart = "${pkg}/bin/gh-runner-build-base --force";
-          TimeoutStartSec = "2h";
-        };
       };
 
       gh-runner-dispatcher = {
@@ -597,23 +549,6 @@ in
           Restart = "always";
           RestartSec = 5;
         };
-      };
-    };
-
-    systemd.timers.gh-runner-base = {
-      wantedBy = [ "timers.target" ];
-      # A changed digest restarts the timer, which starts the build.
-      unitConfig.X-BaseInputs = baseInputs;
-      timerConfig = {
-        OnActiveSec = "30s";
-        OnUnitInactiveSec = "1h";
-      };
-    };
-    systemd.timers.gh-runner-base-rebuild = {
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = cfg.base.rebuildCalendar;
-        Persistent = true;
       };
     };
   };

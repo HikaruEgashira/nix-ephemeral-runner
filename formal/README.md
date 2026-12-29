@@ -17,7 +17,6 @@ not the Rust, shell or JavaScript code, and not behaviour under arbitrary load.
 | `Pipeline` | Queue, reservation, pickup and cleanup end to end |
 | `Ingress` | Receive, persist, acknowledge and redelivery across restarts |
 | `Slots` | Work folder, network and cache partition ownership |
-| `Rollout` | Delivering a new version with checks and rollback |
 | `Observations` | Metrics windows and their sealing |
 | `Demand`, `Tag`, `Trace` | Demand and saturation, non-FIFO pickup, recorded arrival traces |
 

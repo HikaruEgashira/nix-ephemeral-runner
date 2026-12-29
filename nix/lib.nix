@@ -112,7 +112,12 @@ rec {
 
   # The shell layer's settings: paths and addresses only, no thresholds.
   runnerConf =
-    cfg:
+    {
+      cfg,
+      jobRoot,
+      jobRootGui,
+      sudo,
+    }:
     toEnvFile {
       ROOT = cfg.stateDir;
       CACHE_DIR = "${cfg.stateDir}/cache";
@@ -120,10 +125,12 @@ rec {
       JOB_NET_PREFIX = cfg.network.prefix;
       SERVICE_ADDR = (network cfg).serviceAddress;
       MIRROR_PORT = cfg.mirror.port;
-      GUI_SLOTS = if cfg.gui.enable then 1 else 0;
-      NODE_VERSION = cfg.base.nodeVersion;
-      GO_VERSION = cfg.base.goVersion;
-    };
+      JOB_ROOT = jobRoot;
+      SUDO = sudo;
+    }
+    + lib.optionalString cfg.gui.enable (toEnvFile {
+      JOB_ROOT_GUI = jobRootGui;
+    });
 
   # The dispatcher's configuration (read by crates/core `Config`).
   dispatcherConfig =

@@ -123,11 +123,6 @@
     SlotsLegacy = "CacheTrust";
     SlotsNetLegacy = "Network";
   };
-  Rollout = {
-    Rollout = null;
-    RolloutInterruptedLegacy = "IdleClean";
-    RolloutLegacy = "RollbackIntact";
-  };
   Observations = {
     Observations = null;
     BadRowLegacy = "StoreExact";

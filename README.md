@@ -2,7 +2,7 @@
 
 Ephemeral, per-job GitHub Actions self-hosted runners on one NixOS host. Each job gets a fresh
 systemd-nspawn container with its own user namespace, network namespace and Docker daemon, built
-on a read-only Ubuntu 24.04 base. The container is destroyed when the job ends. No runner waits idle:
+on a read-only root from the Nix store. The container is destroyed when the job ends. No runner waits idle:
 a runner is registered with a just-in-time (JIT) configuration only when a job is queued.
 
 The host holds no GitHub credential. It authenticates to AWS with a key that never leaves its TPM,
@@ -62,7 +62,7 @@ flowchart LR
 3. For a queued job it checks the capacity rules (CPU pool, memory budget, live `MemAvailable` and PSI),
    asks the broker for a JIT configuration, writes it to a root-only file, and starts a transient
    systemd unit with the size's CPU and memory limits and an IO weight.
-4. The unit runs `gh-runner-slot`, which mounts an overlay on the base rootfs, creates the job's veth
+4. The unit runs `gh-runner-slot`, which mounts an overlay on the job root, creates the job's veth
    pair, and starts `systemd-nspawn`. Inside, the entry point configures the network, starts dockerd,
    drops to the `runner` user (uid 1001, as on GitHub-hosted runners) and runs the JIT runner.
 5. When the unit stops, `ExecStopPost` removes the overlay, the network and the work folder, and the
@@ -79,12 +79,12 @@ The implementation has three layers. Each piece goes in the lowest layer that ca
 
 | Layer | What goes there | Selection rule |
 | --- | --- | --- |
-| Nix expressions (evaluation time) | The label table and each size's limits; the memory budget, floor, PSI ceilings and the slice limits derived from them; the network addresses; systemd units, slice and timers; `/etc/ephemeral-runner/{config.json,runner.conf,cache.env,resolv.conf}`; the digest that decides when the base rootfs is rebuilt; the TLC suite table; the VM test | Everything that is fixed once the configuration is known. Values are computed once, type-checked by the module system, and visible in `nix eval`. |
+| Nix expressions (evaluation time) | The label table and each size's limits; the memory budget, floor, PSI ceilings and the slice limits derived from them; the network addresses; systemd units, slice and timers; `/etc/ephemeral-runner/{config.json,runner.conf,cache.env,resolv.conf}`; the job root (`nix/job-root.nix`); the TLC suite table; the VM test | Everything that is fixed once the configuration is known. Values are computed once, type-checked by the module system, and visible in `nix eval`. |
 | Rust (runtime) | `gh-runner-dispatcher` (SQS, broker, admission, queue state, back-off), `gh-runner-cache-mount` (`open_tree` / `mount_setattr` / `move_mount`), `gh-runner-fast-entry` (socket activation of dockerd), `gh-runner-worktree` (Btrfs subvolume ioctls) | Long-running state, numeric decisions on live measurements, and syscall-level work where a shell would need to re-resolve paths or pass descriptors. These read the Nix-rendered config and embed no thresholds. |
-| Shell via `writeShellApplication` (runtime) | `gh-runner-netns-up`, `gh-runner-jobnet`, `gh-runner-slot`, `gh-runner-cache-part`, `gh-runner-build-base*`, `gh-runner-promote-base` | One-shot wiring of existing tools (`ip`, `iptables`, `mount`, `systemd-nspawn`, `debootstrap`). Dependencies are pinned through `runtimeInputs`, and shellcheck runs at build time. |
+| Shell via `writeShellApplication` (runtime) | `gh-runner-netns-up`, `gh-runner-jobnet`, `gh-runner-slot`, `gh-runner-cache-part` | One-shot wiring of existing tools (`ip`, `iptables`, `mount`, `systemd-nspawn`). Dependencies are pinned through `runtimeInputs`, and shellcheck runs at build time. |
 
-Files that run inside the Ubuntu container (`runner/job-entry.sh`, `cache-select.sh`, `cache-ack.sh`,
-`gui-entry.sh`, `slot-test.sh`) are plain scripts copied into the base or bound read-only; they are
+Files that run inside the container (`runner/job-entry.sh`, `cache-select.sh`, `cache-ack.sh`,
+`gui-entry.sh`, `slot-test.sh`) are plain scripts reached through `/nix` or bound read-only; they are
 shellchecked by the package build. The broker's reference implementation is a Node.js Lambda with a
 Terraform module.
 
@@ -92,8 +92,22 @@ Deployment is `nixos-rebuild switch`: a new flake revision changes the store pat
 and the dispatcher restarts without stopping running jobs (they are separate units); it reads back its
 queue and adopts those jobs. Before it starts, `gh-runner-accept` runs the acceptance test in a slot
 started like a job, once per version. If that fails, the unit fails, which a deployment can use to
-return to the previous generation. The base rootfs is rebuilt in the background only when its inputs
-change or on the weekly timer, and becomes current only after the same test.
+return to the previous generation. The job root is part of the system
+closure, so a deployment replaces it and a rollback restores it. There is no image to build or refresh:
+tools, including the Actions runner, are updated by updating nixpkgs. GitHub stops giving jobs to a runner
+that is more than 30 days behind, so update nixpkgs at least every few weeks.
+
+**Job root.** `nix/job-root.nix` is a directory of symlinks into the store at the usual paths (`/usr/bin`,
+`/etc`, `/lib64`). `/nix` is bound read-only next to it. Unpatched binaries, such as those `setup-node`,
+`setup-python` or Playwright install, start through [nix-ld](https://github.com/nix-community/nix-ld), which gives them the libraries listed there.
+
+There is no `apt`. Get a missing tool with `nix shell nixpkgs#<tool>` or `job.extraPackages`. Also note:
+
+- **Release binaries.** `gcc` links to the store's glibc, so a dynamically linked binary starts only where
+  that store path exists. Build binaries for other machines with `cargo zigbuild`, a musl target or `CGO_ENABLED=0`.
+- **Containers that mount system directories.** A command mounted from `/usr/bin` needs `/nix/store` in the
+  container too. `/usr/bin/gh` is static and does not.
+- **`container:` jobs.** JavaScript actions fail in them, because the runner's Node is linked to the store.
 
 **Memory.** Admission uses the working set of the runner slice (`memory.current` without clean,
 inactive page cache), not `memory.current`: jobs that have ended leave their page cache charged to the
@@ -148,7 +162,7 @@ do not by themselves lower the host's IO pressure: one job that saturates the di
 
 | Place | On the host | After the job | Can writes be reduced? |
 | --- | --- | --- | --- |
-| Root filesystem (`/home/runner`, `/opt/rustup`, apt packages, ...) | `<stateDir>/slots/<unit>/upper`, overlay on the read-only base | deleted | The base is already shared. Tools that many jobs install can go into it with `base.extraSetup`. `CARGO_HOME` stays per job, because concurrent cleanups would delete each other's sources; its downloads are links into the cache. |
+| Root filesystem (`/home/runner`, `/opt/rustup`, ...) | `<stateDir>/slots/<unit>/upper`, overlay on the job root in the store | deleted | The job root is already shared. Tools that many jobs install can go into it with `job.extraPackages`. `CARGO_HOME` stays per job, because concurrent cleanups would delete each other's sources; its downloads are links into the cache. |
 | Work folder `/w/<id>` | `<stateDir>/work/<id>` | deleted | Checkouts and build output belong to one job. The pnpm store used to be created here again by each job; it is now in the cache partition. |
 | `/tmp` | `<stateDir>/slots/<unit>/tmp` | deleted | No content known to repeat. |
 | `/var/lib/docker` | `<stateDir>/slots/<unit>/docker` | deleted | Jobs that use the same image unpack the same layers. Docker needs its data directory writable and for itself, so sharing it would weaken isolation. The mirror saves the download, not these writes. |
@@ -304,8 +318,7 @@ it should serve, whose webhook delivers `workflow_job` events to an EventBridge 
    }
    ```
 
-   `nixos-rebuild switch` builds the base rootfs on first boot (`gh-runner-base.service`, about 20 minutes)
-   and starts the dispatcher.
+   `nixos-rebuild switch` runs the acceptance test and starts the dispatcher.
 
 4. **Use a label** in a workflow. Each job names exactly one label:
 
@@ -332,7 +345,7 @@ to see the dispatcher configuration a host renders.
 | `shared.{reserveGiB,max,warmupSec,cpuWeight}` | `1`, `32`, `20`, `50` | Shared 2-vCPU reservation, concurrency, warm-up and weight. |
 | `agent.sizes` | `[]` | `-agent` labels: shared CPU with low weight, for jobs that mostly wait on remote services. |
 | `agent.{memMaxGiB,reserveGiB,growthGiB,max,cpuWeight}` | `6`, `2`, `memMaxGiB`, `20`, `20` | Agent limits. |
-| `gui.{enable,sizes,max}` | `false`, `[4]`, `1` | `-gui` labels with Xvfb, Chrome, Android cmdline-tools and noVNC on host `localhost:6080`. |
+| `gui.{enable,sizes,max}` | `false`, `[4]`, `1` | `-gui` labels with Xvfb, Chromium, a JDK and noVNC on host `localhost:6080`. |
 | `cpus` | (required) | CPU numbers runners may use. Dedicated sizes take distinct CPUs. |
 | `memory.budgetGiB` | (required) | Sum of reservations; also the slice's `MemoryMax`. |
 | `memory.floorGiB` | `12` | `MemAvailable` that must remain after starting units' increments and the new one. |
@@ -349,16 +362,16 @@ to see the dispatcher configuration a host renders.
 | `branchCaps` | `[]` | Fixed concurrency caps (`repos`, `branchPrefix`, `max`) for branch prefixes in given repositories, also on an idle host. |
 | `branchShares` | `[]` | Branch groups (`repos`, `branchPrefix`, `cpuShare`; for example bot branches) that hold at most that share of `cpus` while a job outside the group waits, and are not limited otherwise. All sizes count with their label's vCPUs, also in `priorityRepos`. A group that holds nothing may start one larger job. |
 | `unitPrefix` | `"gh-job"` | Prefix of unit and runner names. Must match the broker's `unit_prefix`. |
-| `stateDir` | `/var/lib/gh-runner` | Base rootfs, slots, work folders and the cache. |
+| `stateDir` | `/var/lib/gh-runner` | Slots, work folders and the cache. |
 | `network.prefix` | `"10.201"` | The /16 for per-job /30 networks; `<prefix>.0.1` is the service address. |
 | `network.nameservers` | `["1.1.1.1" "8.8.8.8"]` | Resolvers inside jobs. |
 | `mirror.{enable,port}` | `true`, `5000` | Docker Hub pull-through cache for the jobs' dockerd. |
-| `base.{nodeVersion,goVersion,rebuildCalendar}` | `"22"`, `"1.25.4"`, `"Sun 04:00"` | Base rootfs tool versions and weekly rebuild. |
-| `base.extraSetup` | `""` | Shell commands run as root in the new base, for tools a host's jobs need. |
+| `job.extraPackages` | `[]` | Packages whose commands jobs find in `/usr/bin`, in addition to `nix/job-root.nix`. |
+| `job.extraLibraries` | `[]` | Libraries for unpatched binaries (nix-ld), in addition to `nix/job-root.nix`. |
 | `broker.*` | | Outputs of the Terraform module, plus the certificate and TPM key paths. |
 | `jobNixProfile` | `true` | Point `/nix/var/nix/profiles/default` at nix and cachix, which jobs find first on `PATH`. |
 
-What a job sees: Ubuntu 24.04 x86_64; user `runner` (uid 1001) with passwordless sudo and the `docker`
+What a job sees: a NixOS userland (x86_64) at the usual paths; user `runner` (uid 1001) with passwordless sudo and the `docker`
 and `kvm` groups; Docker with compose and buildx; Nix through the host daemon (actions that install Nix
 detect it and skip); `/dev/kvm` when present; `nproc` equal to the label's vCPU count for dedicated sizes;
 the work folder at `/w/<id>` (short enough for Unix socket paths).
@@ -384,7 +397,7 @@ nix develop                      # cargo, clippy, rustfmt, shellcheck, node, ope
 cargo test --workspace
 node --test broker/aws/lambda/index.spec.mjs
 (cd broker/aws/terraform && tofu init -backend=false && tofu test)
-nix build .#legacyPackages.x86_64-linux.acceptance.driver && ./result/bin/nixos-test-driver  # real base and slot (KVM, internet)
+nix build .#legacyPackages.x86_64-linux.acceptance.driver && ./result/bin/nixos-test-driver  # real slots (KVM, internet)
 nix flake check -L               # package (shellcheck), lib checks, fixture, VM test (x86_64-linux, KVM)
 nix build .#formal-check         # TLC on every model configuration
 ```
@@ -405,6 +418,5 @@ yet. Each has an issue in this repository.
 
 - Adaptive shared capacity: raising the shared 2-vCPU limit in steps under low PSI and lowering it under
   pressure.
-- A Nix-built base image instead of `debootstrap` + `apt`.
 - Mapping the TLA+ models to the Rust implementation (they describe the original dispatcher).
 - A probe that `open_by_handle_at` is unusable inside a job (was a Python check in `slot-test.sh`).

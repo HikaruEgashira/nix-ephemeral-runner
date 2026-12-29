@@ -3,7 +3,7 @@
 //!   gh-runner-dispatcher run --config <config.json>
 //!   gh-runner-dispatcher check-config <config.json>
 //!   gh-runner-dispatcher plan --config <config.json> --state <queue.json>
-//!   gh-runner-dispatcher slot-test --config <config.json> --script <slot-test.sh> --base <base-cli> [--kind gui]
+//!   gh-runner-dispatcher slot-test --config <config.json> --script <slot-test.sh> [--kind gui]
 //!
 //! `plan` prints what `run` would start now from a saved queue and the live
 //! host sample, without calling AWS (used by the NixOS VM test). `slot-test`
@@ -406,7 +406,6 @@ impl Dispatcher {
     fn schedule(&mut self) -> Result<bool, String> {
         let path = std::env::var("PATH").unwrap_or_default();
         let parallelism = self.config.limits.jit_parallelism.max(1) as usize;
-        let base = Path::new(&self.config.paths.state_dir).join("base-cli");
         let mut tried = BTreeSet::new();
         let begin = Instant::now();
         loop {
@@ -418,9 +417,6 @@ impl Dispatcher {
                 &mut self.idle,
                 now_secs(),
             );
-            if !base.exists() {
-                return Ok(false); // The first base is still being built.
-            }
             let now = now_secs();
             self.report_memory_stalls(now);
             let out = select(
@@ -740,7 +736,7 @@ fn plan(config: &Config, state: &State) -> serde_json::Value {
 }
 
 /// Runs the acceptance test in a slot assembled by the same code as a job's.
-fn slot_test(config: &Config, script: &str, base: &str, kind: Kind) -> Result<(), String> {
+fn slot_test(config: &Config, script: &str, kind: Kind) -> Result<(), String> {
     let size = config
         .sizes
         .iter()
@@ -764,7 +760,6 @@ fn slot_test(config: &Config, script: &str, base: &str, kind: Kind) -> Result<()
             "--wait".to_string(),
             "--pipe".into(),
             format!("--setenv=SLOT_TEST_SCRIPT={script}"),
-            format!("--setenv=SLOT_BASE_CLI={base}"),
         ],
     );
     let status = Command::new(&cmd[0])
@@ -803,8 +798,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 Some(other) => return Err(format!("unknown kind {other}")),
             };
             let script = arg(args, "--script").ok_or("--script is required")?;
-            let base = arg(args, "--base").ok_or("--base is required")?;
-            slot_test(&config()?, &script, &base, kind)
+            slot_test(&config()?, &script, kind)
         }
         Some("run") => {
             let config = config()?;
