@@ -25,34 +25,7 @@ async function fetchRun(run: string): Promise<Sample[]> {
     if (!match || job.conclusion === "skipped") continue;
     const steps = (job.steps ?? []).filter((s: any) => s.name.startsWith("phase: ") && s.conclusion !== "skipped");
     const phases = Object.fromEntries(steps.map((s: any) => [s.name.slice(7), seconds(s.started_at, s.completed_at)]));
-    const log = await #!/usr/bin/env bun
-// Collects benchmark runs from the GitHub API and prints medians with 95% bootstrap intervals.
-//
-// Usage: bun bench/collect.ts <out.json> <run id>...     fetch the runs, write the raw samples, print the tables
-//        bun bench/collect.ts <samples.json>             print the tables again
-//
-// Times are GitHub's step timestamps (whole seconds), as in CelestoAI/ci-benchmarks. Failed jobs are
-// kept in the samples and counted, but have no time. Needs an authenticated `gh`.
-import { $ } from "bun";
-
-const REPO = Bun.env.BENCH_REPO ?? "HikaruEgashira/nix-ephemeral-runner";
-type Sample = {
-  run: number; job: number; attempt: number; runner: string; suite: string; iteration: number; conclusion: string;
-  created: string; started: string; queue: number; workload: number | null; phases: Record<string, number>;
-  failedAt: string | null; env: Record<string, string>[]; hardware: any;
-};
-
-const seconds = (from: string, to: string) => (Date.parse(to) - Date.parse(from)) / 1000;
-
-async function fetchRun(run: string): Promise<Sample[]> {
-  const pages = await $`gh api --paginate --slurp ${`repos/${REPO}/actions/runs/${run}/jobs?per_page=100&filter=all`}`.json();
-  const samples: Sample[] = [];
-  for (const job of pages.flatMap((page: any) => page.jobs)) {
-    const match = job.name.match(/^(\S+) (\S+) (\d+)$/);
-    if (!match || job.conclusion === "skipped") continue;
-    const steps = (job.steps ?? []).filter((s: any) => s.name.startsWith("phase: ") && s.conclusion !== "skipped");
-    const phases = Object.fromEntries(steps.map((s: any) => [s.name.slice(7), seconds(s.started_at, s.completed_at)]));
-    const log = await gh api --allow-escape-sequences ${`repos/${REPO}/actions/jobs/${job.id}/logs`}`.nothrow().quiet().text();
+    const log = await $`gh api --allow-escape-sequences ${`repos/${REPO}/actions/jobs/${job.id}/logs`}`.nothrow().quiet().text();
     const lines = (tag: string) => [...log.matchAll(new RegExp(`^\\S+ ${tag} (\\{.*\\})\\s*$`, "gm"))].map((m) => JSON.parse(m[1]));
     samples.push({
       run: Number(run), job: job.id, attempt: job.run_attempt, runner: match[1], suite: match[2], iteration: Number(match[3]),
