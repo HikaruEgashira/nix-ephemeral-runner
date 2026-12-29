@@ -14,13 +14,21 @@ jobs:
     name: ${{ matrix.runner }} ${{ matrix.suite }} ${{ matrix.iteration }}
     strategy:
       fail-fast: false
-      max-parallel: 1 # one host: parallel iterations would slow each other down
+      max-parallel: 2 # one host: more would slow each other down
       matrix:
-        iteration: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        runner: [nix, nix16]
-        suite: [node, docker]
-        exclude:
-          - { runner: nix, suite: node }
+        include:
+          - { iteration: 1, runner: nix, suite: docker-probe }
+          - { iteration: 1, runner: nix16, suite: node }
+          - { iteration: 2, runner: nix16, suite: node }
+          - { iteration: 3, runner: nix16, suite: node }
+          - { iteration: 4, runner: nix16, suite: node }
+          - { iteration: 5, runner: nix16, suite: node }
+          - { iteration: 1, runner: nix, suite: docker }
+          - { iteration: 1, runner: nix16, suite: docker }
+          - { iteration: 2, runner: nix, suite: docker }
+          - { iteration: 2, runner: nix16, suite: docker }
+          - { iteration: 3, runner: nix, suite: docker }
+          - { iteration: 3, runner: nix16, suite: docker }
     runs-on: ${{ matrix.runner == 'nix16' && 'hikae-8vcpu-ubuntu-2404' || 'hikae-4vcpu-ubuntu-2404' }}
     timeout-minutes: 60
     env: &env
