@@ -109,6 +109,9 @@ if [ "${DISPLAY:-}" = :99 ]; then
   google-chrome --headless --no-sandbox --dump-dom about:blank 2>/dev/null | grep -q '<html' && pass "Chrome" || fail "Chrome"
 fi
 rm -rf "$build"
+[ "$(grep -c '^-----BEGIN CERTIFICATE-----$' /etc/ssl/certs/ca-certificates.crt)" -gt 100 ] \
+  && ! grep -q 'TRUSTED CERTIFICATE' /etc/ssl/certs/ca-certificates.crt \
+  && pass "CA bundle has plain certificates only" || fail "CA bundle"
 timeout 5 git credential fill </dev/null >/dev/null 2>&1; [ $? -ne 124 ] && pass "git credential does not hang" || fail "git credential hang"
 [ -f /etc/fonts/fonts.conf ] && [ -n "$(fc-match -f '%{file}' sans-serif 2>/dev/null)" ] \
   && [ "$(fc-match -f '%{family}' sans-serif)" = "DejaVu Sans" ] \

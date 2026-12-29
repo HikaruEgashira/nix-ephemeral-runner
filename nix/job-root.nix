@@ -337,7 +337,8 @@ pkgs.runCommand "ephemeral-runner-job-root${lib.optionalString gui "-gui"}"
     cp -L ${pkgs.sudo}/libexec/sudo/*.so $out/usr/libexec/sudo/
 
     ln -s ${pkgs.nix-ld}/libexec/nix-ld $out/usr/lib64/ld-linux-x86-64.so.2
-    cp -L ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $out/etc/ssl/certs/ca-certificates.crt
+    # The default bundle has `TRUSTED CERTIFICATE` blocks, which gh-aw's sandbox and other PEM readers refuse.
+    cp -L ${pkgs.cacert}/etc/ssl/certs/ca-no-trust-rules-bundle.crt $out/etc/ssl/certs/ca-certificates.crt
     ln -s ca-certificates.crt $out/etc/ssl/certs/ca-bundle.crt
     ln -s certs/ca-certificates.crt $out/etc/ssl/cert.pem
     cp -L ${fonts} $out/etc/fonts/fonts.conf
