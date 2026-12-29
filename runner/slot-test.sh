@@ -93,12 +93,19 @@ retry sh -c "curl -fsSL https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.t
   && "$build"/node-v24.9.0-linux-x64/bin/node -e 'console.log(process.version)' \
   && sudo "$build"/node-v24.9.0-linux-x64/bin/node -e 0 \
   && pass "unpatched binary, also with sudo" || fail "unpatched binary"
+env -i "$build"/node-v24.9.0-linux-x64/bin/node -e 0 && pass "unpatched binary without an environment" || fail "unpatched binary without an environment"
+env -i /bin/bash -c 'ls / >/dev/null && git --version' && env -i /bin/sh -c 'ls / >/dev/null' \
+  && pass "shell without PATH" || fail "shell without PATH"
+for d in /tmp /var/tmp /dev/shm; do
+  touch "$d/.probe-$$" && rm "$d/.probe-$$" && pass "$d writable" || fail "$d not writable"
+done
 ldd "$build"/node-v24.9.0-linux-x64/bin/node | grep 'not found' && fail "ldd of an unpatched binary" || pass "ldd of an unpatched binary"
 retry docker run --rm -v /usr/bin/gh:/usr/bin/gh:ro alpine:3.20 /usr/bin/gh --version \
   && pass "gh runs in a container without /nix" || fail "gh in a container"
 # Agent sandboxes chroot into the job's /usr, /lib64 and /etc with /nix/store added.
 retry docker run --rm --cap-add SYS_CHROOT -v /dev/null:/host/dev/null -v /usr:/host/usr:ro -v /bin:/host/bin:ro -v /lib64:/host/lib64:ro \
-  -v /etc:/host/etc:ro -v /nix/store:/host/nix/store:ro alpine:3.20 chroot /host /bin/bash -c 'git --version && node --version' \
+  -v /etc:/host/etc:ro -v /nix/store:/host/nix/store:ro -v "$build/node-v24.9.0-linux-x64:/host/opt/n:ro" alpine:3.20 \
+  env -i /usr/sbin/chroot /host /bin/bash -c 'git --version && node --version && /opt/n/bin/node --version' \
   && pass "chroot into the job's system directories" || fail "chroot into the job's system directories"
 /opt/actions-runner/run.sh --version && touch /opt/actions-runner/.probe-$$ && rm /opt/actions-runner/.probe-$$ \
   && [ -x /opt/actions-runner/externals/node24/bin/node ] && pass "Actions runner" || fail "Actions runner"

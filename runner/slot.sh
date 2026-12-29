@@ -83,6 +83,7 @@ chmod 1777 "$S/tmp"
 chown 1001:1001 "$WORK"
 chown -R 1001:1001 "$S/upper/home/runner" "$S/upper/opt/"{actions-runner,rustup}
 install -m 644 -o 1001 -g 1001 "$LOWER/opt/rustup/settings.toml" "$S/upper/opt/rustup/settings.toml"
+install -d -m 1777 "$S/upper/var/tmp"
 # The store cannot hold setuid files. $S is closed to other host users (below).
 install -m 4755 "$SUDO" "$S/upper/usr/bin/sudo"
 chmod 700 "$S/sel"

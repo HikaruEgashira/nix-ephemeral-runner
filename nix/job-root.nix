@@ -19,9 +19,18 @@ let
     doCheck = false;
   });
 
+  # Programs that clear the environment must still find their libraries, so the default is a path in /usr,
+  # which agent sandboxes mount too.
+  nix-ld = pkgs.nix-ld.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace src/main.rs --replace-fail /run/current-system/sw/share/nix-ld /usr/share/nix-ld
+    '';
+  });
+
   packages =
     (with pkgs; [
-      bashInteractive
+      # Has the usual default PATH; bashInteractive finds no command without PATH.
+      bashInteractiveFHS
       coreutils
       findutils
       diffutils
@@ -203,6 +212,7 @@ let
     paths = map lib.getLib libraries;
     pathsToLink = [ "/lib" ];
     ignoreCollisions = true;
+    postBuild = "ln -s ${pkgs.stdenv.cc.bintools.dynamicLinker} $out/lib/ld.so";
   };
   dev = pkgs.buildEnv {
     name = "job-dev";
@@ -336,7 +346,8 @@ pkgs.runCommand "ephemeral-runner-job-root${lib.optionalString gui "-gui"}"
     rm -f $out/usr/bin/sudo $out/usr/bin/sudoedit
     cp -L ${pkgs.sudo}/libexec/sudo/*.so $out/usr/libexec/sudo/
 
-    ln -s ${pkgs.nix-ld}/libexec/nix-ld $out/usr/lib64/ld-linux-x86-64.so.2
+    ln -s ${nix-ld}/libexec/nix-ld $out/usr/lib64/ld-linux-x86-64.so.2
+    ln -s ${lib'} $out/usr/share/nix-ld
     # The default bundle has `TRUSTED CERTIFICATE` blocks, which gh-aw's sandbox and other PEM readers refuse.
     cp -L ${pkgs.cacert}/etc/ssl/certs/ca-no-trust-rules-bundle.crt $out/etc/ssl/certs/ca-certificates.crt
     ln -s ca-certificates.crt $out/etc/ssl/certs/ca-bundle.crt
