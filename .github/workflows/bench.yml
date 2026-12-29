@@ -15,15 +15,18 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 1 # one host: parallel iterations would slow each other down
-      matrix: &matrix
-        iteration: [0]
-        suite: [rust, node, docker, cache]
+      matrix:
+        iteration: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        suite: [rust, node, docker, cache-512m]
     runs-on: hikae-4vcpu-ubuntu-2404
     timeout-minutes: 60
     env: &env
       SUITE: ${{ matrix.suite }}
       CI: "true"
       CARGO_TERM_COLOR: never
+      # The rustup in this runner's base (1.26) fails the action's `rustup default --force-non-host`,
+      # and the job would silently use the image's stable toolchain.
+      RUSTUP_TOOLCHAIN: 1.98.1
       RUST_FEATURES: rodio-backend,media-control,image,notify,fzf
       OPENCODE_DISABLE_SHARE: "true"
       TURBO_TELEMETRY_DISABLED: "1"
@@ -66,6 +69,9 @@ jobs:
         with:
           toolchain: 1.98.1
           components: clippy, rustfmt
+      - name: check toolchain
+        if: startsWith(matrix.suite, 'rust')
+        run: rustc --version | grep -F 'rustc 1.98.1 '
       - name: "phase: cargo fmt"
         if: startsWith(matrix.suite, 'rust')
         working-directory: work
@@ -122,9 +128,21 @@ jobs:
           git remote add origin https://github.com/PostHog/posthog.git
           git fetch -q --depth=1 --no-tags origin ba81ecf8f5bccbaee4ec5a1613780e0acfd7585b
           git checkout -q --detach FETCH_HEAD
+      # The default docker-container driver does not start on this runner (suite docker-probe), so both
+      # runners build with the daemon's own BuildKit, without this host's Docker Hub mirror.
       - name: "phase: buildx setup"
         if: matrix.suite == 'docker'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver: docker
+      - name: no Docker Hub mirror
+        if: matrix.suite == 'docker' && runner.environment == 'self-hosted'
+        run: |
+          jq 'del(."registry-mirrors")' /etc/docker/daemon.json > "$RUNNER_TEMP/daemon.json"
+          sudo cp "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          sudo kill -HUP "$(pidof dockerd)"
+          sleep 2
+          test "$(docker info -f '{{len .RegistryConfig.Mirrors}}')" = 0
       - name: "phase: docker build"
         if: matrix.suite == 'docker'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -135,27 +153,27 @@ jobs:
           sbom: false
 
       - name: generate 4 GiB file
-        if: matrix.suite == 'cache'
-        run: head -c 4G /dev/urandom > cache-file
+        if: startsWith(matrix.suite, 'cache')
+        run: head -c ${{ matrix.suite == 'cache' && '4G' || '512M' }} /dev/urandom > cache-file
       - name: "phase: cache save"
-        if: matrix.suite == 'cache'
+        if: startsWith(matrix.suite, 'cache')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: cache-file
-          key: bench-${{ runner.environment }}-${{ matrix.iteration }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: bench-${{ matrix.suite }}-${{ runner.environment }}-${{ matrix.iteration }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: remove file
-        if: matrix.suite == 'cache'
+        if: startsWith(matrix.suite, 'cache')
         run: rm cache-file
       - name: "phase: cache restore"
-        if: matrix.suite == 'cache'
+        if: startsWith(matrix.suite, 'cache')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: cache-file
-          key: bench-${{ runner.environment }}-${{ matrix.iteration }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: bench-${{ matrix.suite }}-${{ runner.environment }}-${{ matrix.iteration }}-${{ github.run_id }}-${{ github.run_attempt }}
           fail-on-cache-miss: true
       - name: verify
-        if: matrix.suite == 'cache'
-        run: test "$(stat -c %s cache-file)" -eq 4294967296
+        if: startsWith(matrix.suite, 'cache')
+        run: test "$(stat -c %s cache-file)" -eq ${{ matrix.suite == 'cache' && '4294967296' || '536870912' }}
 
       - name: hardware
         if: matrix.suite == 'hardware'
@@ -166,16 +184,48 @@ jobs:
           git -C harness checkout -q FETCH_HEAD
           for g in cpu memory disk network docker postgres; do node harness/scripts/hardware-bench.mjs "$g" "$RUNNER_TEMP/m.json" || true; done
           jq -c . "$RUNNER_TEMP/m.json" | sed 's/^/BENCH_HW /'
+      - name: docker probe
+        if: matrix.suite == 'docker-probe'
+        run: |
+          try() { local name=$1; shift; if "$@" >out 2>&1; then echo "BENCH_PROBE $name ok"; else echo "BENCH_PROBE $name FAILED: $(tail -c 400 out | tr '\n' ' ')"; fi; }
+          grep -E ' - sysfs ' /proc/self/mountinfo | sed 's/^/BENCH_PROBE mount /'
+          try run docker run --rm alpine:3.20 true
+          try run-privileged docker run --rm --privileged alpine:3.20 true
+          try buildx-default sh -c 'docker buildx create --name probe --driver docker-container && docker buildx inspect --bootstrap probe'
+          echo "BENCH_PROBE rustup $(rustup --version 2>/dev/null)"
+          echo "BENCH_PROBE cgroup $(cat /proc/self/cgroup) $(cat /sys/fs/cgroup/memory.max 2>&1)"
+
       - name: environment after
         if: always()
         run: *environment
+
+  nix-extra:
+    name: nix ${{ matrix.suite }} ${{ matrix.iteration }}
+    needs: nix
+    if: "!cancelled()"
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        iteration: [1, 2, 3]
+        suite: [docker-probe, rust-warm, node-warm, hardware, cache]
+    runs-on: hikae-4vcpu-ubuntu-2404
+    timeout-minutes: 60
+    env: *env
+    steps: *steps
 
   hosted:
     name: hosted ${{ matrix.suite }} ${{ matrix.iteration }}
     strategy:
       fail-fast: false
       max-parallel: 4
-      matrix: *matrix
+      matrix:
+        iteration: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        suite: [rust, node, docker, cache-512m, cache]
+        include:
+          - { iteration: 1, suite: hardware }
+          - { iteration: 2, suite: hardware }
+          - { iteration: 3, suite: hardware }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env: *env
