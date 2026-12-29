@@ -1,0 +1,38 @@
+# Where the time of a slow build goes: clock, shared CPUs, disk, network. See bench/README.md.
+name: Benchmark probe
+on:
+  push:
+    branches: ["bench/**"]
+    paths: [.github/workflows/bench-probe.yml, bench/probe.mjs]
+permissions:
+  contents: read
+concurrency:
+  group: bench-probe
+jobs:
+  nix:
+    name: nix probe ${{ matrix.iteration }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        iteration: [1, 2, 3, 4]
+    runs-on: hikae-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps: &steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sysbench build-essential pkg-config libssl-dev libasound2-dev libdbus-1-dev libxcb-shape0-dev libxcb-xfixes0-dev >/dev/null
+          rustup toolchain install 1.98.1 --profile minimal
+      - run: node bench/probe.mjs
+  hosted:
+    name: hosted probe ${{ matrix.iteration }}
+    strategy:
+      fail-fast: false
+      matrix:
+        iteration: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: *steps
