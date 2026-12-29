@@ -1,0 +1,36 @@
+# Wait from job creation to runner start when 15 jobs are queued at once. See bench/README.md.
+name: Benchmark burst
+on:
+  push:
+    branches: ["bench/**"]
+    paths: [.github/workflows/bench-burst.yml]
+permissions: {}
+concurrency:
+  group: bench
+  cancel-in-progress: false
+jobs:
+  nix-2c:
+    name: nix burst-2c ${{ matrix.iteration }}
+    strategy: &strategy
+      fail-fast: false
+      matrix:
+        iteration: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    runs-on: hikae-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps: &steps
+      - name: "phase: hold"
+        run: sleep 60
+  nix-4c:
+    name: nix burst-4c ${{ matrix.iteration }}
+    needs: nix-2c
+    if: "!cancelled()"
+    strategy: *strategy
+    runs-on: hikae-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps: *steps
+  hosted:
+    name: hosted burst-4c ${{ matrix.iteration }}
+    strategy: *strategy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps: *steps
