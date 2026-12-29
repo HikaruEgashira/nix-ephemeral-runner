@@ -175,6 +175,9 @@ let
       libxtst
       libxscrnsaver
       libxshmfence
+      libxkbfile
+      libsecret
+      krb5
     ])
     ++ extraLibraries;
 
