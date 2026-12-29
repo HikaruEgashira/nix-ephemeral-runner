@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Prepares one shared-cache partition and prints its path (called by gh-runner-slot as host root).
-#   gh-runner-cache-part <CACHE_DIR> <ROOT> <owner> <class>
+#   gh-runner-cache-part <CACHE_DIR> <owner> <class>
 # Layout: $CACHE_DIR/sealed/<owner>/<class>/{data,home}. Only data ($CACHE_DIR) and home (~/.cache)
 # are shown to a job. The levels above (sealed, <owner>, <class>) are root-owned 0700, so no path that
 # host root resolves goes through a directory a job can write. New partitions are built in a hidden
 # temporary directory and renamed into place; existing ones are only checked, never entered.
 set -euo pipefail
-CACHE_DIR="$1"; ROOT="$2"; OWNER="$3"; CLASS="$4"
+CACHE_DIR="$1"; OWNER="$2"; CLASS="$3"
 [[ "$OWNER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || { echo "cache-part: invalid owner '$OWNER'" >&2; exit 1; }
 case "$CLASS" in main|pr|fork|event) ;; *) echo "cache-part: invalid class '$CLASS'" >&2; exit 1 ;; esac
 CHOWN="${CACHE_PART_CHOWN-1001:1001}"
@@ -26,10 +26,6 @@ if [ ! -e "$part" ] && [ ! -L "$part" ]; then
     case "$d" in *..*) continue ;; esac
     mkdir -p "$new/data/$d"
   done
-  if [ -d "$ROOT/android-cmdline-tools" ]; then
-    mkdir -p "$new/data/android-sdk/cmdline-tools"
-    cp -a "$ROOT/android-cmdline-tools" "$new/data/android-sdk/cmdline-tools/latest"
-  fi
   [ -n "$CHOWN" ] && chown -R "$CHOWN" "$new/data" "$new/home"
   chmod 700 "$new"
   mv -T "$new" "$part" 2>/dev/null || true

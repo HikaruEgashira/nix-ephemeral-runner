@@ -75,10 +75,43 @@ else
   echo "$info"; fail "nix daemon store"
 fi
 touch "${RUSTUP_HOME:-/opt/rustup}/.probe-$$" && rm "${RUSTUP_HOME:-/opt/rustup}/.probe-$$" \
-  && touch "${CARGO_HOME:-/opt/cargo}/.probe-$$" && rm "${CARGO_HOME:-/opt/cargo}/.probe-$$" \
+  && touch "${CARGO_HOME:-$HOME/.cargo}/.probe-$$" && rm "${CARGO_HOME:-$HOME/.cargo}/.probe-$$" \
   && pass "rustup/cargo home writable" || fail "rustup/cargo home not writable by $(id -un)"
+build="$(mktemp -d)"
+printf '#include <openssl/crypto.h>\n#include <stdio.h>\nint main(void) { puts(OpenSSL_version(0)); }\n' > "$build/c.c"
+# shellcheck disable=SC2046
+gcc "$build/c.c" -o "$build/c" $(pkg-config --cflags --libs openssl) && "$build/c" \
+  && pass "C build with pkg-config" || fail "C build with pkg-config"
+printf 'fn main() { println!("rust") }\n' > "$build/r.rs"
+rustc -o "$build/r" "$build/r.rs" && "$build/r" && cargo clippy --version && cargo fmt --version \
+  && pass "default Rust toolchain" || fail "default Rust toolchain"
+printf 'package main\nimport "C"\nfunc main() { println("cgo") }\n' > "$build/g.go"
+(cd "$build" && GOCACHE="$build/gocache" go run g.go) && pass "Go with cgo" || fail "Go with cgo"
+python3 -m venv "$build/venv" && "$build/venv/bin/pip" --version && pass "Python venv" || fail "Python venv"
+# Binaries built for other distributions, as setup-* actions and npm packages install them.
+retry sh -c "curl -fsSL https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.tar.xz | tar -xJ -C '$build'" \
+  && "$build"/node-v24.9.0-linux-x64/bin/node -e 'console.log(process.version)' \
+  && sudo "$build"/node-v24.9.0-linux-x64/bin/node -e 0 \
+  && pass "unpatched binary, also with sudo" || fail "unpatched binary"
+ldd "$build"/node-v24.9.0-linux-x64/bin/node | grep 'not found' && fail "ldd of an unpatched binary" || pass "ldd of an unpatched binary"
+retry docker run --rm -v /usr/bin/gh:/usr/bin/gh:ro alpine:3.20 /usr/bin/gh --version \
+  && pass "gh runs in a container without /nix" || fail "gh in a container"
+# Agent sandboxes chroot into the job's /usr, /lib64 and /etc with /nix/store added.
+retry docker run --rm --cap-add SYS_CHROOT -v /dev/null:/host/dev/null -v /usr:/host/usr:ro -v /bin:/host/bin:ro -v /lib64:/host/lib64:ro \
+  -v /etc:/host/etc:ro -v /nix/store:/host/nix/store:ro alpine:3.20 chroot /host /bin/bash -c 'git --version && node --version' \
+  && pass "chroot into the job's system directories" || fail "chroot into the job's system directories"
+/opt/actions-runner/run.sh --version && touch /opt/actions-runner/.probe-$$ && rm /opt/actions-runner/.probe-$$ \
+  && [ -x /opt/actions-runner/externals/node24/bin/node ] && pass "Actions runner" || fail "Actions runner"
+if [ "${DISPLAY:-}" = :99 ]; then
+  for c in Xvfb xdpyinfo fluxbox x11vnc websockify google-chrome java; do
+    command -v "$c" >/dev/null && pass "GUI command $c" || fail "GUI command $c"
+  done
+  google-chrome --headless --no-sandbox --dump-dom about:blank 2>/dev/null | grep -q '<html' && pass "Chrome" || fail "Chrome"
+fi
+rm -rf "$build"
 timeout 5 git credential fill </dev/null >/dev/null 2>&1; [ $? -ne 124 ] && pass "git credential does not hang" || fail "git credential hang"
 [ -f /etc/fonts/fonts.conf ] && [ -n "$(fc-match -f '%{file}' sans-serif 2>/dev/null)" ] \
+  && [ "$(fc-match -f '%{family}' sans-serif)" = "DejaVu Sans" ] \
   && pass "fontconfig and fonts ($(fc-match sans-serif))" || fail "fontconfig or fonts missing"
 if sudo awk '$1 == 0 && $2 == 0 { found = 1 } END { exit !found }' /proc/self/uid_map; then
   fail "job root is host root (uid_map: $(tr -s ' ' < /proc/self/uid_map))"

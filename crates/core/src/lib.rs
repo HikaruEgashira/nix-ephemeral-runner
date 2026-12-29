@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// What a runner unit runs: the CLI base, the GUI base, or the CLI base with
+/// What a runner unit runs: the CLI root, the GUI root, or the CLI root with
 /// shared CPU for jobs that mostly wait on remote services.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -27,7 +27,7 @@ impl Kind {
         }
     }
 
-    /// The base the slot boots: agent jobs use the CLI base.
+    /// The root the slot boots: agent jobs use the CLI root.
     pub fn slot_kind(self) -> &'static str {
         match self {
             Kind::Gui => "gui",

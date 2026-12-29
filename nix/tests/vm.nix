@@ -1,6 +1,5 @@
 # NixOS VM test of the host side: the module's units and slice, the job network, the dispatcher's
-# admission on a saved queue, and the syscall tools. Booting a real job needs the Ubuntu base rootfs
-# from the network and is outside this test (see the Roadmap in README.md).
+# admission on a saved queue, and the syscall tools. nix/tests/acceptance.nix starts a real slot.
 { self }:
 { lib, ... }:
 {
@@ -25,8 +24,6 @@
         memory.floorGiB = lib.mkForce 1;
         mirror.enable = false;
       };
-      # No network in the VM: do not build the base rootfs.
-      systemd.timers.gh-runner-base.wantedBy = lib.mkForce [ ];
     };
 
   testScript = ''
@@ -55,14 +52,14 @@
         assert host.succeed("cat /sys/fs/cgroup/ghrunner.slice/io.weight").splitlines()[0] == "default 50"
 
     with subtest("a job unit gets its IO weight in the slice"):
-        # The dispatcher starts its real unit; a stand-in for the slot, which needs a base, prints the
+        # The dispatcher starts its real unit; a stand-in for the slot, prints the
         # unit's cgroup and weight.
         host.succeed(
             "printf '%s\\n' '#!/bin/sh' '[ \"$1\" = cleanup ] && exit 0' 'c=$(cut -d: -f3 /proc/self/cgroup); echo \"$c\"; cat \"/sys/fs/cgroup$c/io.weight\"' > /tmp/slot",
             "chmod +x /tmp/slot",
             "sed 's|\"slot\": *\"[^\"]*\"|\"slot\": \"/tmp/slot\"|' /etc/ephemeral-runner/config.json > /tmp/slot.json",
         )
-        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot.json --script /dev/null --base /").splitlines()
+        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot.json --script /dev/null").splitlines()
         assert out[0].startswith("/ghrunner.slice/gh-job-cli-2c-sync"), out
         assert out[1] == "default 100", out
 
@@ -82,7 +79,7 @@
             "chmod +x /tmp/slot-writes",
             "sed 's|\"slot\": *\"[^\"]*\"|\"slot\": \"/tmp/slot-writes\"|' /etc/ephemeral-runner/config.json > /tmp/slot-writes.json",
         )
-        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot-writes.json --script /dev/null --base /")
+        out = host.succeed("gh-runner-dispatcher slot-test --config /tmp/slot-writes.json --script /dev/null")
         assert "secret-name" not in out, out
         usage = json.loads(next(l for l in out.splitlines() if "slot_usage" in l))
         assert usage["unit"].startswith("gh-job-cli-2c-sync"), usage
@@ -135,12 +132,12 @@
         assert host.succeed("gh-runner-worktree destroy 0000abcd /tmp/w").strip() == "absent"
 
     with subtest("cache partitions"):
-        part = host.succeed("gh-runner-cache-part /var/lib/gh-runner/cache /var/lib/gh-runner acme pr").strip()
+        part = host.succeed("gh-runner-cache-part /var/lib/gh-runner/cache acme pr").strip()
         assert part == "/var/lib/gh-runner/cache/sealed/acme/pr", part
         assert host.succeed(f"stat -c %a {part}").strip() == "700"
         host.succeed(f"test -d {part}/data/npm && test -d {part}/home")
-        host.fail("gh-runner-cache-part /var/lib/gh-runner/cache /var/lib/gh-runner acme other")
-        host.fail("gh-runner-cache-part /var/lib/gh-runner/cache /var/lib/gh-runner '../x' pr")
+        host.fail("gh-runner-cache-part /var/lib/gh-runner/cache acme other")
+        host.fail("gh-runner-cache-part /var/lib/gh-runner/cache '../x' pr")
 
     with subtest("cache-mount binds only directories under the allowed root"):
         host.succeed("mkdir -p /tmp/target && echo hi > " + part + "/data/probe")

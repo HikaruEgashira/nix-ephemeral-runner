@@ -5,8 +5,8 @@
 #   gh-runner-slot cleanup <unit>    (ExecStopPost)
 #   gh-runner-slot reap              (removes leftovers of units that are gone)
 #
-# Each job is VM-like: its own network namespace and its own dockerd. It shares only the read-only base
-# rootfs, /nix (through the daemon), the shared cache partition and the host side of its work folder.
+# Each job is VM-like: its own network namespace and its own dockerd. It shares only the read-only root
+# from the Nix store, /nix (through the daemon), the shared cache partition and the host side of its work folder.
 #
 # A job is not host root. --private-users=pick gives each job its own 65536-uid range, so root in the job
 # (sudo included) is an unprivileged uid on the host. Capabilities apply only inside the job's user
@@ -55,17 +55,14 @@ cleanup() {
 if [ "$KIND" = cleanup ]; then cleanup; exit 0; fi
 
 case "$KIND" in
-  cli) B="$ROOT/base-cli"
-       if [ -n "${SLOT_TEST_SCRIPT:-}" ]; then B="${SLOT_BASE_CLI:-$B}"; fi
-       LOWER="$(readlink -f "$B")"; ENTRY=(/usr/local/bin/job-entry.sh /opt/actions-runner/run.sh) ;;
-  gui) G="$(readlink -f "$ROOT/base-gui")"
-       LOWER="$G:$(cat "$G.lower")"; ENTRY=(/usr/local/bin/job-entry.sh /usr/local/bin/gui-entry.sh) ;;
+  cli) LOWER="$JOB_ROOT"; ENTRY=("$JOB_FILES/job-entry.sh" /opt/actions-runner/run.sh) ;;
+  gui) LOWER="$JOB_ROOT_GUI"; ENTRY=("$JOB_FILES/job-entry.sh" "$JOB_FILES/gui-entry.sh") ;;
   *) echo "unknown kind: $KIND" >&2; exit 1 ;;
 esac
 
 # Acceptance test: run SLOT_TEST_SCRIPT instead of the runner (nothing is registered with GitHub).
 if [ -n "${SLOT_TEST_SCRIPT:-}" ]; then
-  ENTRY=(/usr/local/bin/job-entry.sh /bin/bash /tmp/slot-test.sh)
+  ENTRY=("$JOB_FILES/job-entry.sh" /bin/bash /tmp/slot-test.sh)
 fi
 mkdir -p "$ROOT/slots"
 [[ ! -e "$WORK" && ! -L "$WORK" && ! -e "$S" ]] || exit 1
@@ -79,10 +76,15 @@ stop_helpers() {
 trap stop_helpers EXIT
 trap 'exit 143' TERM INT
 mkdir -m 700 "$S"
-mkdir -p "$S/upper/etc" "$S/upper/home/runner/.cache" "$S/work" "$S/root" "$S/tmp" "$S/docker" "$S/sysfs" "$S/sel"
+mkdir -p "$S/upper/etc" "$S/upper/usr/bin" "$S/upper/home/runner/"{.cache,.cargo/registry} \
+  "$S/upper/opt/"{actions-runner,rustup/toolchains} "$S/work" "$S/root" "$S/tmp" "$S/docker" "$S/sysfs" "$S/sel"
 WORK_MODE="$(gh-runner-worktree create "$ID")"
 chmod 1777 "$S/tmp"
-chown 1001:1001 "$WORK" "$S/upper/home/runner" "$S/upper/home/runner/.cache"
+chown 1001:1001 "$WORK"
+chown -R 1001:1001 "$S/upper/home/runner" "$S/upper/opt/"{actions-runner,rustup}
+install -m 644 -o 1001 -g 1001 "$LOWER/opt/rustup/settings.toml" "$S/upper/opt/rustup/settings.toml"
+# The store cannot hold setuid files. $S is closed to other host users (below).
+install -m 4755 "$SUDO" "$S/upper/usr/bin/sudo"
 chmod 700 "$S/sel"
 # Setuid files a job leaves must not be reachable by unprivileged host processes: close $S and $WORK.
 chmod 700 "$S" "$WORK"
@@ -123,9 +125,7 @@ ARGS=(-q -D "$S/root" --register=no --keep-unit --as-pid2 --link-journal=no
       --bind="$S/docker:/var/lib/docker:idmap"   # overlay2 cannot run on top of overlayfs
       # /nix is shared read-only (writes go through the daemon); the job's uid is not a trusted user.
       --bind-ro=/nix
-      --setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       --setenv=GIT_TERMINAL_PROMPT=0
-      --setenv=ImageOS=ubuntu24 --setenv=ImageVersion=self-hosted
       --setenv=GH_RUNNER_CACHE_DIR="$CACHE_DIR"
       --setenv=GH_WORKTREE_MODE="$WORK_MODE"
       --setenv=GH_RUNNER_VCPU="${GH_RUNNER_VCPU:-2}"
@@ -145,7 +145,7 @@ fi
 while IFS= read -r line; do   # not IFS='=': that drops a trailing '=' of the value
   k="${line%%=*}"
   [[ -z "$k" || "$k" == \#* || "$k" == "$line" ]] || ARGS+=(--setenv="$k=${line#*=}")
-done < /etc/ephemeral-runner/cache.env
+done < <(cat "$LOWER/etc/environment" /etc/ephemeral-runner/cache.env)
 
 if [ -e /dev/kvm ]; then ARGS+=(--bind=/dev/kvm); fi
 if [ -e /dev/net/tun ]; then ARGS+=(--bind=/dev/net/tun); fi
@@ -193,7 +193,7 @@ watch_cache() {
       # shellcheck disable=SC2018
       class="$(timeout 2 head -c 16 "$S/sel/request" | tr -cd 'a-z')"
       case "$class" in main|pr|fork|event) ;; *) echo "cache-select: rejected request '$class'" >&2; return ;; esac
-      part="$(gh-runner-cache-part "$CACHE_DIR" "$ROOT" "$OWNER" "$class")" || return
+      part="$(gh-runner-cache-part "$CACHE_DIR" "$OWNER" "$class")" || return
       # gh-runner-cache-mount opens without following symlinks and checks the target is under sealed/.
       if gh-runner-cache-mount "$PID" "$CACHE_DIR/sealed" "$part/data" "$CACHE_DIR" "$part/home" /home/runner/.cache; then
         printf '%s\n' "$class" > "$S/done.new" && mv -fT "$S/done.new" "$S/sel/done"
