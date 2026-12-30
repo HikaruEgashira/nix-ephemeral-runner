@@ -149,7 +149,7 @@ resource "aws_iam_role_policy" "broker" {
 resource "aws_lambda_function" "broker" {
   function_name    = "${var.name}-broker"
   role             = aws_iam_role.broker.arn
-  runtime          = "nodejs22.x"
+  runtime          = "nodejs24.x"
   architectures    = ["arm64"]
   handler          = "index.handler"
   filename         = data.archive_file.broker.output_path
