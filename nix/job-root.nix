@@ -99,7 +99,7 @@ let
       gettext
       perl
 
-      nodejs_22
+      nodejs_24
       pnpm
       yarn
       go
